@@ -279,7 +279,7 @@ is set and valid; none is required.
 | Header | Value |
 | --- | --- |
 | `Caravana-Origin-Commit` | `GITHUB_SHA` |
-| `Caravana-Origin-Ref` | `GITHUB_REF`, for example `refs/heads/main` |
+| `Caravana-Origin-Ref` | `GITHUB_REF`, for example `refs/heads/main`; in preview mode `refs/heads/GITHUB_HEAD_REF`, the pull request's branch |
 | `Caravana-Origin-Actor` | `GITHUB_ACTOR` |
 | `Caravana-Origin-Run` | `GITHUB_SERVER_URL/GITHUB_REPOSITORY/actions/runs/GITHUB_RUN_ID` (https only) |
 | `Caravana-Origin-Repository` | `GITHUB_REPOSITORY` |

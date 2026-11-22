@@ -655,6 +655,9 @@ eq "commit still sent" 0123456789abcdef0123456789abcdef01234567 "$(req POST "$DE
 run_case origin-ghes '{}' CARAVANA_APP=web GITHUB_SERVER_URL=https://git.example.com/ GITHUB_RUN_ID=9
 exit_is 0
 eq "run URL from the server URL" https://git.example.com/acme/web/actions/runs/9 "$(req POST "$DEPLOYS" 0 '.headers["caravana-origin-run"]')"
+run_case origin-pr-not-preview '{}' CARAVANA_APP=web GITHUB_REF=refs/pull/12/merge GITHUB_HEAD_REF=feature/x
+exit_is 0
+eq "outside preview mode the ref is GITHUB_REF" refs/pull/12/merge "$(req POST "$DEPLOYS" 0 '.headers["caravana-origin-ref"]')"
 
 echo "== preview mode"
 GHTOKEN="ghs_TESTGITHUBTOKEN0123456789abcdefghij"
@@ -758,6 +761,13 @@ case "$c" in *'`0123456789ab`'*) pass ;; *) fail "the comment has the 12-charact
 case "$c" in *'sign in as `team` with your project'*) pass ;; *) fail "the comment mentions the team password" "$c" ;; esac
 value_hidden "$SECRET1"
 value_hidden "$SECRET2"
+
+run_case preview-head-ref "$(ov "$GH" "$SRC")" "${PV[@]}" GITHUB_REF=refs/pull/12/merge GITHUB_HEAD_REF=feature/checkout-v2
+exit_is 0
+eq "the preview's ref is the pull request's branch" refs/heads/feature/checkout-v2 "$(req POST "$PREVIEW_DEPLOYS" 0 '.headers["caravana-origin-ref"]')"
+run_case preview-long-head-ref "$(ov "$GH" "$SRC")" "${PV[@]}" "GITHUB_HEAD_REF=$(printf 'b%.0s' $(seq 1 300))"
+exit_is 0
+eq "the branch ref is cut to 255" 255 "$(req POST "$PREVIEW_DEPLOYS" 0 '.headers["caravana-origin-ref"] | length')"
 
 echo "-- synchronize: the image replaces the stored one, the comment is edited"
 run_case preview-sync "$(ov "$GH" "$PREVIEW_APP" "$OLD_COMMENT" '{"environments": {"existing": ["pr-12"]}}')" \

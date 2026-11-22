@@ -28,7 +28,8 @@
 # From GitHub Actions, when set: GITHUB_SHA, GITHUB_REF, GITHUB_ACTOR,
 # GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID (sent as origin headers),
 # GITHUB_OUTPUT and GITHUB_STEP_SUMMARY (outputs and the job summary);
-# in preview mode also GITHUB_EVENT_NAME, GITHUB_EVENT_PATH and
+# in preview mode also GITHUB_EVENT_NAME, GITHUB_EVENT_PATH,
+# GITHUB_HEAD_REF (the origin ref, in the place of GITHUB_REF) and
 # GITHUB_API_URL (default https://api.github.com).
 #
 # The tokens go to curl on stdin as a config line, never as an argument, and
@@ -288,7 +289,11 @@ add_origin() {
 
 sha="${GITHUB_SHA:-}"
 if printf '%s' "$sha" | grep -Eq '^[0-9a-fA-F]{7,64}$'; then add_origin Caravana-Origin-Commit "$sha"; fi
-add_origin Caravana-Origin-Ref "$(printable "${GITHUB_REF:-}" 255)"
+# A pull request run's GITHUB_REF is refs/pull/<n>/merge, which names no
+# branch; a preview says the pull request's branch, GITHUB_HEAD_REF.
+ref="${GITHUB_REF:-}"
+if [ "$PREVIEW" = true ] && [ -n "${GITHUB_HEAD_REF:-}" ]; then ref="refs/heads/$GITHUB_HEAD_REF"; fi
+add_origin Caravana-Origin-Ref "$(printable "$ref" 255)"
 add_origin Caravana-Origin-Actor "$(printable "${GITHUB_ACTOR:-}" 100)"
 add_origin Caravana-Origin-Repository "$(printable "${GITHUB_REPOSITORY:-}" 200)"
 if [ -n "${GITHUB_SERVER_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
