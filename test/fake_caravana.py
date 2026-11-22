@@ -29,14 +29,29 @@ Scenario keys (all optional; see test/run.sh for the defaults):
     absolute_location true: the Location header is a full URL
   promote          what POST /v1/apps/{id}/promote does: target (app ID of the
                    target), initial, final, polls, error, warnings, post_error
+  apps             {app ID: AppRecord parts}: GET /v1/apps/{id} answers that one
+                   (404 for an ID not in the map); without it, "app" answers for
+                   every ID
+  environments     POST /v1/projects/{p}/environments: existing (names that answer
+                   409 environment_exists), limit (true: 409 preview_limit)
+  delete_app       DELETE /v1/apps/{id}: status (default 204)
+  delete_env       DELETE /v1/projects/{p}/environments/{e}: status (default 204);
+                   409 answers not_empty
+  gh_token         the bearer token the fake GitHub API (/repos/...) accepts
+  comments         the pull request's comments, [{id, body}]
+  comments_page    page size of the comments list (default 100); a Link rel="next"
+                   header (an absolute URL) points at the next page
+  gh_fail          status: every comment write answers this instead
 """
 import json
 import os
 import re
 import sys
+import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 port_file, log_file, scenario_file = sys.argv[1:4]
 with open(scenario_file) as f:
@@ -51,6 +66,11 @@ APP_PATH = re.compile(r"^/v1/apps/([^/]+)$")
 DEPLOYMENTS_PATH = re.compile(r"^/v1/apps/([^/]+)/deployments$")
 DEPLOYMENT_PATH = re.compile(r"^/v1/apps/([^/]+)/deployments/([^/]+)$")
 PROMOTE_PATH = re.compile(r"^/v1/apps/([^/]+)/promote$")
+ENVIRONMENTS_PATH = re.compile(r"^/v1/projects/([^/]+)/environments$")
+ENVIRONMENT_PATH = re.compile(r"^/v1/projects/([^/]+)/environments/([^/]+)$")
+COMMENTS_PATH = re.compile(r"^/repos/([^/]+/[^/]+)/issues/(\d+)/comments$")
+COMMENT_PATH = re.compile(r"^/repos/([^/]+/[^/]+)/issues/comments/(\d+)$")
+comments = [dict(c) for c in scenario.get("comments", [])]
 
 FINAL = ("healthy", "failed", "reverted", "superseded")
 
@@ -100,12 +120,14 @@ class Handler(BaseHTTPRequestHandler):
             os.replace(log_file + ".tmp", log_file)
             self.route(raw_body)
 
-    do_GET = do_POST = do_PUT = do_DELETE = handle_any
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
 
     # --- routes -----------------------------------------------------------
 
     def route(self, raw_body):
         time.sleep(scenario.get("delay", 0))
+        if self.path.startswith("/repos/"):
+            return self.github(raw_body)
         token = scenario.get("token", "")
         if self.headers.get("Authorization") != "Bearer " + token:
             return self.reply(401, error_body("unauthorized", "sign in or send a valid API token"))
@@ -122,10 +144,72 @@ class Handler(BaseHTTPRequestHandler):
             return self.post_promote(m.group(1), raw_body)
         if (m := APP_PATH.match(path)) and self.command == "GET":
             return self.get_app(m.group(1))
+        if (m := APP_PATH.match(path)) and self.command == "DELETE":
+            return self.delete_app(m.group(1))
+        if (m := ENVIRONMENTS_PATH.match(path)) and self.command == "POST":
+            return self.post_environment(m.group(1), raw_body)
+        if (m := ENVIRONMENT_PATH.match(path)) and self.command == "DELETE":
+            return self.delete_environment(m.group(1), m.group(2))
         return self.reply(404, error_body("not_found", "no such route in the fake"))
 
+    def post_environment(self, project, raw_body):
+        cfg = scenario.get("environments", {})
+        name = json.loads(raw_body).get("name", "")
+        if cfg.get("limit"):
+            return self.reply(409, error_body(
+                "preview_limit", "project %s has 5 open previews (pr-3, pr-4, pr-7, pr-9, pr-11), its limit; "
+                "close one or raise the limit" % project, "name"))
+        if name in cfg.get("existing", []):
+            return self.reply(409, error_body("environment_exists", "environment %s exists" % name, "name"))
+        return self.reply(201, {"name": name, "project": project})
+
+    def delete_app(self, app_id):
+        status = scenario.get("delete_app", {}).get("status", 204)
+        if status == 404:
+            return self.reply(404, error_body("app_not_found", "no app %r" % app_id))
+        return self.reply(status, raw="")
+
+    def delete_environment(self, project, name):
+        status = scenario.get("delete_env", {}).get("status", 204)
+        if status == 409:
+            return self.reply(409, error_body("not_empty", "environment %s still has apps: web" % name))
+        if status == 404:
+            return self.reply(404, error_body("environment_not_found", "no environment %s" % name))
+        return self.reply(status, raw="")
+
+    # --- a fake GitHub: the pull request comments ---------------------------
+
+    def github(self, raw_body):
+        if self.headers.get("Authorization") != "Bearer " + scenario.get("gh_token", ""):
+            return self.reply(401, {"message": "Bad credentials"})
+        parts = urlsplit(self.path)
+        if self.command != "GET" and scenario.get("gh_fail"):
+            return self.reply(scenario["gh_fail"], {"message": "Resource not accessible by integration"})
+        if (m := COMMENTS_PATH.match(parts.path)):
+            if self.command == "GET":
+                size = scenario.get("comments_page", 100)
+                page = int(parse_qs(parts.query).get("page", ["1"])[0])
+                chunk = comments[(page - 1) * size:page * size]
+                headers = {}
+                if page * size < len(comments):
+                    headers["Link"] = '<http://%s%s?per_page=100&page=%d>; rel="next", <http://x/>; rel="last"' % (
+                        self.headers.get("Host"), parts.path, page + 1)
+                return self.reply(200, chunk, headers)
+            if self.command == "POST":
+                new = {"id": 1000 + len(comments), "body": json.loads(raw_body)["body"]}
+                comments.append(new)
+                return self.reply(201, new)
+        if (m := COMMENT_PATH.match(parts.path)) and self.command == "PATCH":
+            for c in comments:
+                if c["id"] == int(m.group(2)):
+                    c["body"] = json.loads(raw_body)["body"]
+                    return self.reply(200, c)
+            return self.reply(404, {"message": "Not Found"})
+        return self.reply(404, {"message": "Not Found"})
+
     def get_app(self, app_id):
-        rec = scenario.get("app")
+        apps = scenario.get("apps")
+        rec = apps.get(app_id) if apps is not None else scenario.get("app")
         if rec is None:
             return self.reply(404, error_body("app_not_found", "no app %r" % app_id))
         body = {
@@ -148,7 +232,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_deploy(self, app_id, raw_body):
         cfg = scenario.get("deploy", {})
-        rec = scenario.get("app")
+        apps = scenario.get("apps")
+        rec = apps.get(app_id) if apps is not None else scenario.get("app")
         if cfg.get("post_error"):
             return self.reply_error(cfg["post_error"])
 
@@ -246,7 +331,15 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(spec["status"], {"error": spec["error"]})
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind asks DNS for this host's name, which hangs
+        # where there is no resolver; the name is never used here.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
+server = Server(("127.0.0.1", 0), Handler)
 with open(port_file, "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()

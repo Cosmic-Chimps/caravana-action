@@ -160,6 +160,71 @@ same job right after deploying, add `promote: production` to the staging step in
 In that case the outputs `deployment-id`, `status` and `job-version` are empty and `promotion-id`
 and `promotion-status` are set.
 
+## A preview for every pull request
+
+With `preview: true` the action gives each pull request its own environment, `pr-<number>`, and
+its own copy of the app in it. The image is the one your CI built for the pull request; Caravana
+only runs it. When the pull request closes, the preview is removed.
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+  packages: write
+  pull-requests: write   # for the comment
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      # ... on opened, synchronize and reopened: build and push the image as above ...
+      - uses: Cosmic-Chimps/caravana-action@v1
+        with:
+          url: https://caravana.example.com
+          token: ${{ secrets.CARAVANA_TOKEN }}   # a deploy token for shop/web
+          preview: true
+          project: shop
+          name: web
+          image: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}   # not needed on closed
+          preview-domain: pr-{pr}-web.example.com
+          preview-secrets: |
+            DB_PASSWORD=${{ secrets.PREVIEW_DB_PASSWORD }}
+```
+
+What it does, for pull request 12:
+
+- **opened, synchronize, reopened.** It opens environment `pr-12` in the project (one that exists is
+  fine; Caravana's limit of open previews refuses a new one with `preview_limit`, and the step fails
+  with its message). If the preview app `shop--pr-12--web` already exists, it deploys the new image into
+  it as stored. Otherwise it copies the app of `preview-from` (default `staging`,
+  `shop--staging--web`) and deploys that with these changes: the image on the service; the domain
+  `preview-domain` (`{pr}` is the number) on that service, and no other domain; no `backup` and no
+  `published` ports; and a value for each plain secret from `preview-secrets` (a preview can't read
+  staging's secrets). A secret with no value there ends the step before anything is created, naming
+  it; a line for a secret the app doesn't have is a warning. Without `preview-domain` the preview has
+  no domain at all. The step waits until the preview is healthy.
+- **closed.** It deletes the preview app, then the environment. An environment that still holds
+  another app's preview stays (a notice); the other app's own close removes it.
+- **The comment.** The pull request gets one comment per app, found by a marker and edited on every
+  push: the address, the status, the commit and, when there is a domain, a reminder that Caravana
+  may ask for the project's preview password (user `team`). On close it says "Preview closed and
+  removed." A refused comment call is a warning, not a failure. `github-token` needs
+  `pull-requests: write`; set it empty for no comment.
+- **Forks.** GitHub gives pull requests from forks no secrets, so there is no token and no preview:
+  the step ends with a notice and succeeds.
+- Other pull request actions (`labeled` and so on) end with a notice and succeed.
+
+With `preview: true`, `project` and `name` are required, `image` is required except on `closed`, and
+`app`, `environment`, `promote` and `definition` are refused. `service` says which service gets the
+image and the domain when the app has several. `wait` must be `true`.
+
+A deploy token for `shop`/`web` is enough: Caravana lets it open and close preview environments
+(`pr-<number>`) of its own project and delete its own app there, and nothing else. Needs a Caravana
+with previews (API 0.54).
+
 ## Inputs
 
 | Input | Required | Default | What it does |
@@ -175,6 +240,11 @@ and `promotion-status` are set.
 | `timeout` | no | `600` | Seconds to wait for a deployment (and again for a promotion). Caravana carries on after a timeout. |
 | `promote` | no | | An environment of the app's project to promote to. With `image` or `definition`, the deployment is made first and promoted once healthy; alone, nothing is deployed and the newest healthy deployment is promoted. Needs `wait: true`. |
 | `fail-on-superseded` | no | `false` | Fail the step when a newer deploy replaced this one. Caravana's newest deploy wins, so by default the older step passes. |
+| `preview` | no | `false` | `true` gives the pull request its own preview (see [A preview for every pull request](#a-preview-for-every-pull-request)). Needs `project` and `name`; refuses `app`, `environment`, `promote` and `definition`. |
+| `preview-from` | no | `staging` | The environment whose app is copied into a new preview. |
+| `preview-domain` | no | | The preview's host, with `{pr}` for the pull request number: `pr-{pr}-web.example.com`. Empty: the preview has no domain. |
+| `preview-secrets` | no | | Lines `NAME=value`: the values of the copied app's plain secrets. Each value is masked in the log. |
+| `github-token` | no | the workflow's token | For the pull request comment. Empty: no comment. |
 
 What happens, in order: the action reads the app; with only `promote` it goes straight to the promotion. Otherwise it sends the deploy (a new definition, the stored
 app with the new image and `If-Match` so a concurrent edit is not overwritten, or an empty body to
@@ -192,7 +262,9 @@ redeploy); follows the deployment every 5 seconds until it is `healthy`, `failed
 | `status` | `healthy`, `failed`, `reverted`, `superseded`, or the last status seen when waiting stopped. |
 | `promotion-id` | The promotion's deployment ID, when `promote` is set. |
 | `promotion-status` | The promotion's final status, when `promote` is set. |
-| `mode` | What the step did: `define` (the app got its definition from `definition`), `replace-image`, `redeploy` (as stored) or `promote-only`. The job summary says it too. |
+| `mode` | What the step did: `define` (the app got its definition from `definition`), `replace-image`, `redeploy` (as stored), `promote-only`, or in preview mode `preview` or `preview-closed`. The job summary says it too. |
+| `preview-environment` | The preview's environment, `pr-<number>`, in preview mode. |
+| `preview-url` | The preview's address (`https://<host>`) in preview mode; empty without a domain. |
 
 The step also writes a table to the job summary (status, deployment, job version, image digests,
 commit), prints Caravana's warnings as `::warning::` lines, and reports failures as `::error::` lines
@@ -222,6 +294,13 @@ Nothing else about your repository or workflow is sent.
   host is not followed with the token.
 - A token containing characters a Caravana token never has (quotes, spaces, line breaks) is
   refused, so it cannot alter curl's configuration.
+- Use `pull_request`, not `pull_request_target`, for previews of pull requests from forks you don't
+  trust: `pull_request_target` runs with your secrets, so building and previewing a fork's code there
+  hands it your tokens.
+- In preview mode the GitHub token and every value of `preview-secrets` are masked too. The GitHub token
+  goes to curl on standard input like the Caravana token, and only to `GITHUB_API_URL` (a next page of
+  comments on another host is not followed). The values reach Caravana in the deploy request and
+  nowhere else: not a command line, the outputs, the job summary or the comment.
 - Use `https://`. A plain `http://` address (other than localhost) works but prints a warning.
 - Use a deploy token for one app, not a full API token.
 - Pin the action to a commit SHA if you want to review updates, for example
@@ -234,6 +313,7 @@ Nothing else about your repository or workflow is sent.
 - Caravana 0.8.1 or later (API 0.19) for deploy tokens (a token for one app) and for the deploy's
   origin (commit, ref, actor, run) being recorded and shown; an older Caravana ignores the
   origin headers.
+- Caravana with previews (API 0.54) for `preview: true`.
 - A runner with bash, curl and jq. GitHub-hosted Linux and macOS runners have all three.
 
 ## Development

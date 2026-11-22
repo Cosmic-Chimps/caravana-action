@@ -18,12 +18,21 @@
 #   CARAVANA_PROMOTE      an environment to promote to once healthy
 #   CARAVANA_FAIL_ON_SUPERSEDED  "true" fails the step when a newer deploy won
 #   CARAVANA_POLL_SECONDS seconds between reads of a rollout (default 5)
+# Preview mode (a pull request gets its own environment, pr-<number>):
+#   CARAVANA_PREVIEW      "true" turns it on (needs CARAVANA_PROJECT and CARAVANA_NAME;
+#                         CARAVANA_APP, CARAVANA_ENVIRONMENT and CARAVANA_PROMOTE are refused)
+#   CARAVANA_PREVIEW_FROM the environment whose app is copied (default staging)
+#   CARAVANA_PREVIEW_DOMAIN  the preview's host, {pr} is the pull request number
+#   CARAVANA_PREVIEW_SECRETS lines NAME=value for the copied app's plain secrets
+#   CARAVANA_GITHUB_TOKEN for the pull request comment (empty: no comment)
 # From GitHub Actions, when set: GITHUB_SHA, GITHUB_REF, GITHUB_ACTOR,
 # GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID (sent as origin headers),
-# GITHUB_OUTPUT and GITHUB_STEP_SUMMARY (outputs and the job summary).
+# GITHUB_OUTPUT and GITHUB_STEP_SUMMARY (outputs and the job summary);
+# in preview mode also GITHUB_EVENT_NAME, GITHUB_EVENT_PATH and
+# GITHUB_API_URL (default https://api.github.com).
 #
-# The token goes to curl on stdin as a config line, never as an argument, and
-# is never printed.
+# The tokens go to curl on stdin as a config line, never as an argument, and
+# are never printed.
 set -euo pipefail
 
 # ---------------------------------------------------------------- messages
@@ -56,10 +65,81 @@ TIMEOUT="${CARAVANA_TIMEOUT:-600}"
 PROMOTE="${CARAVANA_PROMOTE:-}"
 FAIL_ON_SUPERSEDED="${CARAVANA_FAIL_ON_SUPERSEDED:-false}"
 POLL_SECONDS="${CARAVANA_POLL_SECONDS:-5}"
+PREVIEW="${CARAVANA_PREVIEW:-false}"
+PREVIEW_FROM="${CARAVANA_PREVIEW_FROM:-staging}"
+PREVIEW_DOMAIN="${CARAVANA_PREVIEW_DOMAIN:-}"
+PREVIEW_SECRETS="${CARAVANA_PREVIEW_SECRETS:-}"
+GH_TOKEN="${CARAVANA_GITHUB_TOKEN:-}"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 
 # Masking comes first: from here on the token may not appear anywhere.
 if [ -n "$TOKEN" ]; then
   echo "::add-mask::$TOKEN"
+fi
+
+case "$PREVIEW" in true|false) ;; *) die "The input 'preview' must be 'true' or 'false' (got '$PREVIEW')." ;; esac
+
+# ------------------------------------------------------- preview: the event
+
+# Everything about the pull request is read before the token is checked: a pull
+# request from a fork gets no secrets, so its token is empty and that is not an
+# error. PR_MODE is "open" (opened, synchronize, reopened) or "close".
+PR_NUMBER=""
+PR_MODE=""
+if [ "$PREVIEW" = true ]; then
+  # The GitHub token and every preview secret value are masked at once. A
+  # value is never put in a message, an argument or the outputs.
+  if [ -n "$GH_TOKEN" ]; then
+    echo "::add-mask::$GH_TOKEN"
+    if ! printf '%s' "$GH_TOKEN" | grep -Eq '^[A-Za-z0-9._~+/=-]+$'; then
+      die "The input 'github-token' has characters a GitHub token never has (check for quotes, spaces or line breaks)."
+    fi
+  fi
+  : > "$work/psecrets.txt"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in *=*) ;; *) die "The input 'preview-secrets' has a line without '=': each line is NAME=value." ;; esac
+    pname="${line%%=*}"
+    pvalue="${line#*=}"
+    if [ -n "$pvalue" ]; then echo "::add-mask::$pvalue"; fi
+    if ! printf '%s' "$pname" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
+      die "The input 'preview-secrets' has a name that is not a secret name (letters, digits and '_', not starting with a digit): '$pname'."
+    fi
+    [ -n "$pvalue" ] || die "The input 'preview-secrets' gives no value for $pname."
+    printf '%s=%s\n' "$pname" "$pvalue" >> "$work/psecrets.txt"
+  done <<< "$PREVIEW_SECRETS"
+  # NAME -> value, as JSON, for jq to read from a file (never from an argument).
+  jq -nR '[inputs | index("=") as $i | {(.[:$i]): .[$i+1:]}] | add // {}' < "$work/psecrets.txt" > "$work/psecrets.json"
+
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request|pull_request_target) ;;
+    *) die "The input 'preview' works on pull_request events, but this run is a '${GITHUB_EVENT_NAME:-non-GitHub}' event." ;;
+  esac
+  if [ -z "${GITHUB_EVENT_PATH:-}" ] || [ ! -f "$GITHUB_EVENT_PATH" ]; then
+    die "The input 'preview' needs the event file (GITHUB_EVENT_PATH) of the pull request."
+  fi
+  PR_NUMBER="$(jq -r '.pull_request.number // .number // ""' "$GITHUB_EVENT_PATH" 2> /dev/null)" ||
+    die "The event file is not JSON."
+  PR_ACTION="$(jq -r '.action // ""' "$GITHUB_EVENT_PATH")"
+  PR_FORK="$(jq -r '.pull_request.head.repo.fork // false' "$GITHUB_EVENT_PATH")"
+  if ! printf '%s' "$PR_NUMBER" | grep -Eq '^[1-9][0-9]{0,8}$'; then
+    die "The event file has no pull request number."
+  fi
+  if [ "$PR_FORK" = true ] && [ -z "$TOKEN" ]; then
+    notice "Pull request #$PR_NUMBER comes from a fork: pull requests from forks get no preview, GitHub gives them no secrets."
+    exit 0
+  fi
+  case "$PR_ACTION" in
+    opened|synchronize|reopened) PR_MODE=open ;;
+    closed) PR_MODE=close ;;
+    *)
+      notice "A pull request '$PR_ACTION' event makes no preview change (only opened, synchronize, reopened and closed do)."
+      exit 0
+      ;;
+  esac
 fi
 
 [ -n "$URL" ]   || die "The input 'url' is empty: give your Caravana address, for example https://caravana.example.com."
@@ -94,6 +174,34 @@ valid_name() {
     die "The input '$1' ('$2') must be a lowercase name: a-z, 0-9 and '-', at most 63 characters, no '--'."
   fi
 }
+
+# Preview mode: the environment is pr-<number> and the app is
+# <project>--pr-<number>--<name>, so the inputs that name another place are
+# refused, each by name.
+preview_host=""
+if [ "$PREVIEW" = true ]; then
+  [ -z "$APP_INPUT" ]    || die "The input 'app' can't be used with 'preview': give 'project' and 'name' (the environment is pr-$PR_NUMBER)."
+  [ -z "$ENVIRONMENT" ]  || die "The input 'environment' can't be used with 'preview': the preview's environment is pr-$PR_NUMBER."
+  [ -z "$PROMOTE" ]      || die "The input 'promote' can't be used with 'preview': a preview is not promoted."
+  [ -z "$DEFINITION" ]   || die "The input 'definition' can't be used with 'preview': the preview is made from the app in '$PREVIEW_FROM'."
+  [ -n "$PROJECT" ]      || die "The input 'project' is empty: 'preview' needs 'project' and 'name'."
+  [ -n "$NAME" ]         || die "The input 'name' is empty: 'preview' needs 'project' and 'name'."
+  [ "$WAIT" = true ]     || die "The input 'preview' needs 'wait' to be true: the pull request comment says whether the preview is healthy."
+  if [ "$PR_MODE" = open ] && [ -z "$IMAGE" ]; then
+    die "The input 'image' is empty: a preview needs the image the pull request built."
+  fi
+  valid_name preview-from "$PREVIEW_FROM"
+  ENVIRONMENT="pr-$PR_NUMBER"
+  if [ -n "$PREVIEW_DOMAIN" ] && [ "$PR_MODE" = open ]; then
+    preview_host="$(printf '%s' "${PREVIEW_DOMAIN//\{pr\}/$PR_NUMBER}" | tr '[:upper:]' '[:lower:]')"
+    if [ "${#preview_host}" -gt 253 ] || ! printf '%s' "$preview_host" | grep -Eq '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'; then
+      die "The input 'preview-domain' ('$PREVIEW_DOMAIN') does not make a host name for pull request $PR_NUMBER: use lowercase letters, digits, '-' and '.', with {pr} for the number."
+    fi
+    if [ "${PREVIEW_DOMAIN#*\{pr\}}" = "$PREVIEW_DOMAIN" ]; then
+      warning "The input 'preview-domain' has no {pr}: every pull request would ask for the same host, and only one preview can have it."
+    fi
+  fi
+fi
 
 # The app ID: the bare name in project "default", environment "production";
 # otherwise <project>--<environment>--<name>. This is Caravana's rule.
@@ -144,8 +252,6 @@ if [ -n "$DEFINITION" ]; then
     die "The input 'definition' ('$DEFINITION') is not a JSON file holding an app: {\"source\":{\"kind\":\"image\"},\"services\":[...]}."
 fi
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 body="$work/body"
 headers="$work/headers"
 
@@ -246,9 +352,204 @@ location_of() {
   tr -d '\r' < "$headers" | awk 'tolower($1) == "location:" { print $2 }' | tail -n 1
 }
 
+# ------------------------------------------------------------- summary
+
+write_summary() {
+  [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+  {
+    echo "### Caravana"
+    echo
+    echo "| | |"
+    echo "| --- | --- |"
+    for line in ${summary_lines[@]+"${summary_lines[@]}"}; do echo "$line"; done
+    if [ -n "$summary_note" ]; then echo; echo "$summary_note"; fi
+  } >> "$GITHUB_STEP_SUMMARY"
+}
+
+# A step that ends in a hurry still leaves its summary (and, in preview mode,
+# its pull request comment).
+exit_with_summary() { preview_finish; write_summary; exit "$1"; }
+
+# --------------------------------------------------------------- preview
+
+deploy_status=""            # set again by track, below
+preview_commented=false
+preview_url=""
+GH_API="${GITHUB_API_URL:-https://api.github.com}"
+GH_API="${GH_API%/}"
+gh_body="$work/gh.body"
+gh_headers="$work/gh.headers"
+GH_CODE=""
+COMMENT_ID=""
+marker="<!-- caravana-preview:$APP_ID -->"
+TARGET_SERVICE=""
+
+if [ "$PREVIEW" = true ]; then
+  set_output preview-environment "$ENVIRONMENT"
+  if [ -z "$GH_TOKEN" ]; then
+    notice "The input 'github-token' is empty: the pull request gets no comment."
+  fi
+fi
+
+# gh_call METHOD PATH-OR-URL [curl args...]: one GitHub API request, the way
+# call does it: the token on stdin, the status in GH_CODE, the answer in
+# $gh_body and its headers in $gh_headers. A comment is never worth ending the
+# step, so nothing here dies.
+gh_call() {
+  local method="$1" target="$2"
+  shift 2
+  case "$target" in http://*|https://*) ;; *) target="$GH_API$target" ;; esac
+  : > "$gh_body"
+  : > "$gh_headers"
+  if ! GH_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
+    curl --silent --show-error --max-time 30 --config - \
+      -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+      -X "$method" -o "$gh_body" -D "$gh_headers" -w '%{http_code}' "$@" "$target" 2> "$work/gh.err")"; then
+    GH_CODE="000"
+  fi
+}
+
+gh_why() {
+  if [ "$GH_CODE" = 000 ]; then head -c 120 "$work/gh.err" | tr '\r\n' '  '; return; fi
+  echo "HTTP $GH_CODE: $(jq -r '.message // ""' "$gh_body" 2> /dev/null | head -c 120 | tr '\r\n' '  ')"
+}
+
+# find_comment sets COMMENT_ID to the pull request comment that carries this
+# app's marker ("" when there is none), following the pages. Returns 1 when
+# the comments can't be read.
+find_comment() {
+  COMMENT_ID=""
+  local url="/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" pages=0 next
+  while [ -n "$url" ] && [ "$pages" -lt 20 ]; do
+    gh_call GET "$url"
+    [ "$GH_CODE" = 200 ] || return 1
+    COMMENT_ID="$(jq -r --arg m "$marker" 'first(.[] | select((.body // "") | contains($m)) | .id) // ""' "$gh_body" 2> /dev/null)" || return 1
+    if [ -n "$COMMENT_ID" ]; then return 0; fi
+    # Only a next page on the GitHub API we were given is followed: the token goes with it.
+    next="$(tr -d '\r' < "$gh_headers" | awk 'tolower($1) == "link:"' | grep -o '<[^>]*>; rel="next"' | head -n 1 | sed 's/^<\(.*\)>;.*$/\1/' || true)"
+    case "$next" in "$GH_API"/*) url="$next" ;; *) url="" ;; esac
+    pages=$((pages + 1))
+  done
+  return 0
+}
+
+# post_comment TEXT [edit-only]: the one comment of this preview, edited when
+# it exists, else created (unless edit-only). A refused call is a warning.
+post_comment() {
+  [ -n "$GH_TOKEN" ] || return 0
+  if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+    warning "No pull request comment: GITHUB_REPOSITORY is not set."
+    return 0
+  fi
+  if ! find_comment; then
+    warning "No pull request comment: could not read the comments ($(gh_why))."
+    return 0
+  fi
+  jq -n --arg b "$1" '{body: $b}' > "$work/comment.json"
+  if [ -n "$COMMENT_ID" ]; then
+    gh_call PATCH "/repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" \
+      -H 'Content-Type: application/json' --data-binary "@$work/comment.json"
+  elif [ "${2:-}" = edit-only ]; then
+    return 0
+  else
+    gh_call POST "/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+      -H 'Content-Type: application/json' --data-binary "@$work/comment.json"
+  fi
+  case "$GH_CODE" in
+    2??) echo "Pull request comment written." ;;
+    *) warning "The pull request comment was refused ($(gh_why))." ;;
+  esac
+}
+
+# preview_body STATUS: the comment's text.
+preview_body() {
+  local address run=""
+  if [ -n "$preview_url" ]; then address="[$preview_url]($preview_url)"; else address="none (the preview has no domain)"; fi
+  if [ -n "${GITHUB_SERVER_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
+    run="${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+  fi
+  echo "$marker"
+  echo "### Caravana preview of \`$NAME\`"
+  echo
+  echo "- **Address:** $address"
+  echo "- **Status:** \`$1\`"
+  if [ -n "${GITHUB_SHA:-}" ]; then echo "- **Commit:** \`$(printable "${GITHUB_SHA:0:12}" 12)\`"; fi
+  if [ -n "$run" ]; then echo "- **Run:** $(printable "$run" 500)"; fi
+  if [ -n "$preview_url" ]; then
+    echo
+    echo "If Caravana asks for a password, sign in as \`team\` with your project's preview password."
+  fi
+}
+
+# preview_finish comments the outcome of an open (or updated) preview, once.
+# A superseded deployment says nothing: the newer one will.
+preview_finish() {
+  [ "$PREVIEW" = true ] && [ "$PR_MODE" = open ] || return 0
+  [ "$preview_commented" = false ] || return 0
+  preview_commented=true
+  case "$deploy_status" in ''|superseded) return 0 ;; esac
+  post_comment "$(preview_body "$deploy_status")"
+}
+
+# ensure_preview_environment: pr-<n> exists after this (201, or already there).
+ensure_preview_environment() {
+  echo "Opening preview environment '$ENVIRONMENT' of project '$PROJECT'."
+  call_or_die POST "/v1/projects/$PROJECT/environments" -H 'Content-Type: application/json' \
+    --data "$(jq -nc --arg n "$ENVIRONMENT" '{name: $n}')"
+  case "$HTTP_CODE" in
+    201) ;;
+    409)
+      if [ "$(error_code)" = environment_exists ]; then
+        echo "Environment '$ENVIRONMENT' already exists."
+      else
+        summary_note="Opening the preview environment was refused (409): $(describe_error)"
+        write_summary
+        fail_http "opening preview environment '$ENVIRONMENT'"
+      fi
+      ;;
+    *) fail_http "opening preview environment '$ENVIRONMENT'" ;;
+  esac
+}
+
+# preview_close: the pull request closed. Deletes the preview's app, then its
+# environment, and edits the comment; each already gone is fine.
+preview_close() {
+  echo "Closing preview '$ENVIRONMENT' of project '$PROJECT'."
+  set_output mode preview-closed
+  add_summary "| Did | closed the preview and removed its app |"
+  add_summary "| App | \`$APP_ID\` |"
+  call_or_die DELETE "/v1/apps/$APP_ID"
+  case "$HTTP_CODE" in
+    2??) echo "Deleted app '$APP_ID'." ;;
+    404) echo "App '$APP_ID' was already gone." ;;
+    *) fail_http "deleting preview app '$APP_ID'" ;;
+  esac
+  call_or_die DELETE "/v1/projects/$PROJECT/environments/$ENVIRONMENT"
+  case "$HTTP_CODE" in
+    2??) echo "Deleted environment '$ENVIRONMENT'." ;;
+    404) echo "Environment '$ENVIRONMENT' was already gone." ;;
+    409)
+      if [ "$(error_code)" = not_empty ]; then
+        notice "Environment '$ENVIRONMENT' stays: another app of project '$PROJECT' still has a preview there. Its own pull request closing removes it."
+        summary_note="Environment \`$ENVIRONMENT\` stays: another app still has a preview there."
+      else
+        fail_http "deleting preview environment '$ENVIRONMENT'"
+      fi
+      ;;
+    *) fail_http "deleting preview environment '$ENVIRONMENT'" ;;
+  esac
+  post_comment "$(printf '%s\n%s\n' "$marker" "Preview closed and removed.")" edit-only
+  write_summary
+  exit 0
+}
+
 # --------------------------------------------------------- read the app
 
 echo "Caravana app '$APP_ID' at $base"
+
+if [ "$PREVIEW" = true ] && [ "$PR_MODE" = close ]; then
+  preview_close
+fi
 
 app_exists=false
 app_defined=false
@@ -278,10 +579,11 @@ read_app() {
 
 read_app
 
-# set_image FILE: FILE holds an App; its one service (or the one
-# named by the 'service' input) gets the image from the 'image' input.
-set_image() {
-  local file="$1" count target
+# pick_target FILE: FILE holds an App; TARGET_SERVICE becomes its one service
+# (or the one named by the 'service' input), the one that gets the image (and,
+# in preview mode, the preview's domain).
+pick_target() {
+  local file="$1" count
   count="$(jq '(.services // []) | length' "$file")"
   if [ "$count" -eq 0 ]; then
     die "The app has no services to put the image '$IMAGE' on: check the input 'definition'."
@@ -290,21 +592,109 @@ set_image() {
     if [ "$(jq --arg s "$SERVICE" '[.services[] | select(.name == $s)] | length' "$file")" -eq 0 ]; then
       die "The input 'service' ('$SERVICE') is not a service of app '$APP_ID' (it has: $(jq -r '[.services[].name] | join(", ")' "$file"))."
     fi
-    target="$SERVICE"
+    TARGET_SERVICE="$SERVICE"
   elif [ "$count" -gt 1 ]; then
     die "App '$APP_ID' has $count services ($(jq -r '[.services[].name] | join(", ")' "$file")): give the input 'service' to say which gets the image."
   else
-    target="$(jq -r '.services[0].name' "$file")"
+    TARGET_SERVICE="$(jq -r '.services[0].name' "$file")"
   fi
-  jq --arg s "$target" --arg image "$IMAGE" \
+}
+
+# set_image FILE: the target service of the App in FILE gets the image from
+# the 'image' input.
+set_image() {
+  local file="$1"
+  pick_target "$file"
+  jq --arg s "$TARGET_SERVICE" --arg image "$IMAGE" \
     '.services |= map(if .name == $s then .image = $image else . end)' "$file" > "$file.new"
   mv "$file.new" "$file"
+}
+
+# ------------------------------------------------------- preview: the app
+
+# rewrite_domains FILE: the target service serves only the preview's host (on
+# the port of its first domain, else its first port), and no other service
+# has a domain.
+rewrite_domains() {
+  if ! jq --arg s "$TARGET_SERVICE" --arg host "$preview_host" '
+      .services |= map(
+        if .name == $s then
+          ((((.domains // [])[0].port) // ((.ports // [])[0].name)) // "") as $p
+          | if $p == "" then error("noport") else .domains = [{host: $host, port: $p}] end
+        else del(.domains) end)' "$1" > "$1.new" 2> /dev/null; then
+    die "Service '$TARGET_SERVICE' of app '$APP_ID' has no port to serve the preview domain: the input 'preview-domain' needs a service with a port."
+  fi
+  mv "$1.new" "$1"
+}
+
+# preview_domains FILE: the stored preview app is kept as it is, domains
+# included, unless it doesn't serve the host the 'preview-domain' input gives.
+preview_domains() {
+  [ -n "$preview_host" ] || return 0
+  local current
+  current="$(jq -r --arg s "$TARGET_SERVICE" '[.services[] | select(.name == $s) | (.domains // [])[].host] | join(",")' "$1")"
+  if [ "$current" != "$preview_host" ]; then rewrite_domains "$1"; fi
+}
+
+# preview_definition makes $work/preview-def.json: the app of the 'preview-from'
+# environment as a preview wants it. The image is set later, as for any
+# definition. Everything that can be refused is refused here, before the first
+# change is made in Caravana.
+preview_definition() {
+  local source_id="$PROJECT--$PREVIEW_FROM--$NAME" def="$work/preview-def.json" missing unused
+  call_or_die GET "/v1/apps/$source_id"
+  case "$HTTP_CODE" in
+    200) ;;
+    404) die "App $NAME has no $PREVIEW_FROM copy to make a preview from ('$source_id' does not exist): the preview is a copy of it." ;;
+    *) fail_http "reading app '$source_id'" ;;
+  esac
+  if [ "$(jq -r '.defined' "$body")" != true ]; then
+    die "App $NAME has no $PREVIEW_FROM copy to make a preview from ('$source_id' has no definition yet)."
+  fi
+  jq '.app' "$body" > "$def"
+  pick_target "$def"
+
+  missing="$(jq -r --slurpfile ps "$work/psecrets.json" '
+    [.services[].secrets[]? | select(.value == null and .from == null) | .name as $n | select(($ps[0] | has($n)) | not) | $n] | unique | join(", ")' "$def")"
+  if [ -n "$missing" ]; then
+    die "The input 'preview-secrets' has no value for: $missing. A preview can't read $PREVIEW_FROM's secrets; give each as a NAME=value line."
+  fi
+  unused="$(jq -r --slurpfile ps "$work/psecrets.json" '
+    ([.services[].secrets[]? | select(.value == null and .from == null) | .name]) as $names
+    | $ps[0] | keys | map(select(. as $k | $names | index($k) | not)) | join(", ")' "$def")"
+  if [ -n "$unused" ]; then
+    warning "The input 'preview-secrets' has $unused, which app '$NAME' does not have as a secret without a provider: ignored."
+  fi
+
+  jq --arg id "$APP_ID" --slurpfile ps "$work/psecrets.json" '
+    .id = $id
+    | .services |= map(
+        del(.backup)
+        | (if .ports then .ports |= map(del(.published)) else . end)
+        | (if .secrets then .secrets |= map(if .value == null and .from == null then .value = $ps[0][.name] else . end) else . end))' \
+    "$def" > "$def.new"
+  mv "$def.new" "$def"
+  # Domains: none, or the preview's host on the target service.
+  if [ -n "$preview_host" ]; then
+    rewrite_domains "$def"
+  else
+    jq '.services |= map(del(.domains))' "$def" > "$def.new"
+    mv "$def.new" "$def"
+  fi
+  DEFINITION="$def"
 }
 
 # ----------------------------------------------------------- the deploy
 
 payload="$work/payload.json"
 mode=""            # replace-image | define | redeploy | promote-only
+
+# A preview that isn't there yet (or has no definition) is made from the app
+# of the 'preview-from' environment; one that is there only gets the image.
+if [ "$PREVIEW" = true ] && [ "$app_defined" != true ]; then
+  preview_definition
+fi
+
 if [ -n "$PROMOTE" ] && [ -z "$IMAGE" ] && [ -z "$DEFINITION" ]; then
   # Only a promotion: nothing is deployed first, so what runs in the target is
   # exactly what the source's newest healthy deployment pinned. Caravana refuses
@@ -331,13 +721,21 @@ fi
 
 # What this run does, as an output and the summary's first row, so a first
 # release ("defined") reads apart from the ones after it.
-set_output mode "$mode"
-case "$mode" in
-  replace-image) add_summary "| Did | deployed a new image into the stored app |" ;;
-  define)        add_summary "| Did | defined the app from \`$DEFINITION\` and deployed it |" ;;
-  redeploy)      add_summary "| Did | redeployed the app as stored |" ;;
-  promote-only)  add_summary "| Did | promoted only, without deploying first |" ;;
-esac
+if [ "$PREVIEW" = true ]; then
+  set_output mode preview
+  case "$mode" in
+    replace-image) add_summary "| Did | deployed the pull request's image into preview \`$ENVIRONMENT\` |" ;;
+    define)        add_summary "| Did | opened preview \`$ENVIRONMENT\` from \`$PREVIEW_FROM\` and deployed it |" ;;
+  esac
+else
+  set_output mode "$mode"
+  case "$mode" in
+    replace-image) add_summary "| Did | deployed a new image into the stored app |" ;;
+    define)        add_summary "| Did | defined the app from \`$DEFINITION\` and deployed it |" ;;
+    redeploy)      add_summary "| Did | redeployed the app as stored |" ;;
+    promote-only)  add_summary "| Did | promoted only, without deploying first |" ;;
+  esac
+fi
 
 # build_payload makes $payload for the mode, from the app as just read.
 build_payload() {
@@ -345,6 +743,7 @@ build_payload() {
     replace-image)
       jq '.app' "$record" > "$payload"
       set_image "$payload"
+      if [ "$PREVIEW" = true ]; then preview_domains "$payload"; fi
       ;;
     define)
       cp "$DEFINITION" "$payload"
@@ -381,6 +780,16 @@ if [ "$mode" != promote-only ]; then
     define)        echo "App '$APP_ID' has no definition yet; defining it from $DEFINITION." ;;
     redeploy)      echo "No image given: redeploying app '$APP_ID' as stored (tags are looked up again)." ;;
   esac
+
+  if [ "$PREVIEW" = true ]; then
+    # What the preview answers at, as the app is about to be deployed.
+    preview_url=""
+    preview_address="$(jq -r --arg s "$TARGET_SERVICE" '[.services[] | select(.name == $s) | (.domains // [])[0].host // empty] | first // ""' "$payload")"
+    if [ -n "$preview_address" ]; then preview_url="https://$preview_address"; fi
+    set_output preview-url "$preview_url"
+    if [ -n "$preview_url" ]; then add_summary "| Preview address | $preview_url |"; fi
+    ensure_preview_environment
+  fi
 
   send_deploy
   if [ "$HTTP_CODE" = 412 ] && [ "$(error_code)" = app_changed ] && [ "$mode" = replace-image ]; then
@@ -453,22 +862,8 @@ describe_wait() {
 
 # ------------------------------------------------------------- summary
 
-# summary_lines, summary_note and add_summary are set up with the outputs, above.
-
-write_summary() {
-  [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
-  {
-    echo "### Caravana"
-    echo
-    echo "| | |"
-    echo "| --- | --- |"
-    for line in ${summary_lines[@]+"${summary_lines[@]}"}; do echo "$line"; done
-    if [ -n "$summary_note" ]; then echo; echo "$summary_note"; fi
-  } >> "$GITHUB_STEP_SUMMARY"
-}
-
-# A step that ends in a hurry still leaves its summary.
-exit_with_summary() { write_summary; exit "$1"; }
+# summary_lines, summary_note, add_summary, write_summary and
+# exit_with_summary are set up before the app is read, above.
 
 # digests_of: the answer's pinned images, one per line.
 digests_of() { jq -r '(.digests // {}) | to_entries[] | "\(.key): \(.value)"' "$body" 2> /dev/null || true; }
@@ -598,4 +993,5 @@ if [ -n "$PROMOTE" ]; then
   esac
 fi
 
+preview_finish
 write_summary

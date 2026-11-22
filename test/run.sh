@@ -112,9 +112,13 @@ run_case() {
   sampler_pid=$!
 
   case_token="$TOKEN"
+  case_gh_token=""
   local a
   for a in "$@"; do
-    case "$a" in CARAVANA_TOKEN=*) case_token="${a#CARAVANA_TOKEN=}" ;; esac
+    case "$a" in
+      CARAVANA_TOKEN=*) case_token="${a#CARAVANA_TOKEN=}" ;;
+      CARAVANA_GITHUB_TOKEN=*) case_gh_token="${a#CARAVANA_GITHUB_TOKEN=}" ;;
+    esac
   done
 
   (
@@ -130,6 +134,7 @@ run_case() {
     export GITHUB_SERVER_URL=https://github.com
     export GITHUB_REPOSITORY=acme/web
     export GITHUB_RUN_ID=212
+    export GITHUB_API_URL="http://127.0.0.1:$port"
     [ "$#" -gt 0 ] && export "$@"
     exec "$script"
   ) > "$out" 2>&1
@@ -143,23 +148,25 @@ run_case() {
   fake_pid=""
   [ -f "$log" ] || echo '[]' > "$log"
 
-  check_no_token_leak
+  check_no_token_leak "$case_token"
+  check_no_token_leak "$case_gh_token"
 }
 
-# The token may appear in the ::add-mask:: line (that is how the runner learns
+# A token may appear in the ::add-mask:: line (that is how the runner learns
 # what to hide) and in the Authorization header the fake saw. Nowhere else.
-check_no_token_leak() {
-  [ -n "$case_token" ] || return 0
-  if grep -v '^::add-mask::' "$out" | grep -qF -- "$case_token"; then
-    fail "the token is in the step's output"
+check_no_token_leak() { # TOKEN
+  local t="$1"
+  [ -n "$t" ] || return 0
+  if grep -v '^::add-mask::' "$out" | grep -qF -- "$t"; then
+    fail "a token is in the step's output"
   else pass; fi
-  if [ -f "$outputs" ] && grep -qF -- "$case_token" "$outputs"; then fail "the token is in the outputs file"; else pass; fi
-  if [ -f "$summary" ] && grep -qF -- "$case_token" "$summary"; then fail "the token is in the job summary"; else pass; fi
-  if jq -r '.[].path' "$log" | grep -qF -- "$case_token"; then fail "the token is in a request URL"; else pass; fi
-  if jq -r '.[] | (.body, (.headers | del(.authorization) | tostring))' "$log" | grep -qF -- "$case_token"; then
-    fail "the token is in a request body or another header"
+  if [ -f "$outputs" ] && grep -qF -- "$t" "$outputs"; then fail "a token is in the outputs file"; else pass; fi
+  if [ -f "$summary" ] && grep -qF -- "$t" "$summary"; then fail "a token is in the job summary"; else pass; fi
+  if jq -r '.[].path' "$log" | grep -qF -- "$t"; then fail "a token is in a request URL"; else pass; fi
+  if jq -r '.[] | (.body, (.headers | del(.authorization) | tostring))' "$log" | grep -qF -- "$t"; then
+    fail "a token is in a request body or another header"
   else pass; fi
-  if grep -qF -- "$case_token" "$dir/ps"; then fail "the token is on a process command line"; else pass; fi
+  if grep -qF -- "$t" "$dir/ps"; then fail "a token is on a process command line"; else pass; fi
 }
 
 # ------------------------------------------------------------- assertions
@@ -648,6 +655,270 @@ eq "commit still sent" 0123456789abcdef0123456789abcdef01234567 "$(req POST "$DE
 run_case origin-ghes '{}' CARAVANA_APP=web GITHUB_SERVER_URL=https://git.example.com/ GITHUB_RUN_ID=9
 exit_is 0
 eq "run URL from the server URL" https://git.example.com/acme/web/actions/runs/9 "$(req POST "$DEPLOYS" 0 '.headers["caravana-origin-run"]')"
+
+echo "== preview mode"
+GHTOKEN="ghs_TESTGITHUBTOKEN0123456789abcdefghij"
+SECRET1="s3cr3t-Pw-0001"
+SECRET2="zz-unused-9"
+
+# event FILE ACTION NUMBER FORK: a pull_request event file.
+event() {
+  jq -nc --arg a "$2" --argjson n "$3" --argjson f "$4" \
+    '{action: $a, number: $n, pull_request: {number: $n, head: {repo: {fork: $f}}}}' > "$1"
+}
+event "$tmp/ev-opened.json" opened 12 false
+event "$tmp/ev-sync.json" synchronize 12 false
+event "$tmp/ev-closed.json" closed 12 false
+event "$tmp/ev-labeled.json" labeled 12 false
+event "$tmp/ev-fork.json" opened 12 true
+echo '{"zen": "no number here"}' > "$tmp/ev-nonumber.json"
+
+# ov JSON...: scenario overlays merged, later ones winning.
+ov() { printf '%s\n' "$@" | jq -c -s 'reduce .[] as $o ({}; . * $o)'; }
+
+GH="{\"gh_token\": \"$GHTOKEN\"}"
+SRC='{"apps": {"shop--staging--web": {"defined": true, "revision": "aaaa111122223333", "app": {
+  "id": "shop--staging--web", "source": {"kind": "image"}, "services": [
+    {"name": "web", "image": "ghcr.io/acme/web:staging", "env": {"A": "1"},
+     "ports": [{"name": "http", "containerPort": 8080, "published": 3478}],
+     "domains": [{"host": "staging.example.com", "port": "http", "teamOnly": true}],
+     "backup": {"engine": "postgres"},
+     "secrets": [{"name": "DB_PASS"}, {"name": "VAULT", "from": {"provider": "bella", "path": "p/x"}}]},
+    {"name": "worker", "image": "ghcr.io/acme/worker:staging",
+     "domains": [{"host": "w.example.com", "port": "x"}], "backup": {"engine": "volume"}}]}}}}'
+PREVIEW_APP='{"apps": {"shop--pr-12--web": {"defined": true, "revision": "bbbb111122223333", "app": {
+  "id": "shop--pr-12--web", "source": {"kind": "image"}, "services": [
+    {"name": "web", "image": "ghcr.io/acme/web:old", "ports": [{"name": "http", "containerPort": 8080}],
+     "domains": [{"host": "pr-12-web.example.com", "port": "http", "teamOnly": true}],
+     "secrets": [{"name": "DB_PASS"}]},
+    {"name": "worker", "image": "ghcr.io/acme/worker:staging"}]}}}}'
+MARKER='<!-- caravana-preview:shop--pr-12--web -->'
+OLD_COMMENT="{\"comments\": [{\"id\": 5, \"body\": \"someone else\"}, {\"id\": 77, \"body\": \"$MARKER\\nold\"}]}"
+
+PV=(CARAVANA_PREVIEW=true CARAVANA_PROJECT=shop CARAVANA_NAME=web "CARAVANA_IMAGE=$IMG" CARAVANA_SERVICE=web
+  'CARAVANA_PREVIEW_DOMAIN=pr-{pr}-web.example.com'
+  "CARAVANA_PREVIEW_SECRETS=DB_PASS=$SECRET1"$'\n'"EXTRA=$SECRET2"
+  "CARAVANA_GITHUB_TOKEN=$GHTOKEN" GITHUB_EVENT_NAME=pull_request "GITHUB_EVENT_PATH=$tmp/ev-opened.json")
+
+# value_hidden VALUE: a preview secret's value is in the deploy body (it has to
+# be) and nowhere else: not the output, outputs, summary, comments, a process
+# command line or a request path.
+value_hidden() {
+  if grep -v '^::add-mask::' "$out" | grep -qF -- "$1"; then fail "a secret value is in the step's output"; else pass; fi
+  if [ -f "$outputs" ] && grep -qF -- "$1" "$outputs"; then fail "a secret value is in the outputs file"; else pass; fi
+  if [ -f "$summary" ] && grep -qF -- "$1" "$summary"; then fail "a secret value is in the job summary"; else pass; fi
+  if jq -r '.[] | select(.path | startswith("/repos/")) | .body' "$log" | grep -qF -- "$1"; then fail "a secret value is in a comment"; else pass; fi
+  if jq -r '.[].path' "$log" | grep -qF -- "$1"; then fail "a secret value is in a request URL"; else pass; fi
+  if grep -qF -- "$1" "$dir/ps"; then fail "a secret value is on a process command line"; else pass; fi
+}
+comment_body() { req "$1" "$2" "$3" '.body | fromjson | .body'; }
+COMMENTS='^/repos/acme/web/issues/12/comments'
+ONE_COMMENT='^/repos/acme/web/issues/comments/77$'
+ENVS='^/v1/projects/shop/environments$'
+PREVIEW_DEPLOYS='^/v1/apps/shop--pr-12--web/deployments$'
+
+echo "-- opened: a new preview from staging"
+run_case preview-opened "$(ov "$GH" "$SRC")" "${PV[@]}"
+exit_is 0
+eq "first line is the mask" "::add-mask::$TOKEN" "$(head -n 1 "$out")"
+out_has "::add-mask::$GHTOKEN"
+out_has "::add-mask::$SECRET1"
+eq "the source app was read" 1 "$(count GET '^/v1/apps/shop--staging--web$')"
+eq "the preview app was read" 1 "$(count GET '^/v1/apps/shop--pr-12--web$')"
+eq "environment created" 1 "$(count POST "$ENVS")"
+eq "environment body" '{"name":"pr-12"}' "$(posted_json POST "$ENVS" 0)"
+eq "environment content type" application/json "$(req POST "$ENVS" 0 '.headers["content-type"]')"
+eq "the first change is the environment" "/v1/projects/shop/environments" "$(jq -r '[.[] | select(.method == "POST")][0].path' "$log")"
+eq "one deploy, into the preview" 1 "$(count POST "$PREVIEW_DEPLOYS")"
+eq "no If-Match (the app is defined, not replaced)" "" "$(req POST "$PREVIEW_DEPLOYS" 0 '.headers["if-match"] // ""')"
+eq "the definition: image, domain, no backup, no published, secret from the input" \
+  "$(jq -S -c --arg i "$IMG" --arg p "$SECRET1" '{id: "shop--pr-12--web", source: {kind: "image"}, services: [
+      {name: "web", image: $i, env: {A: "1"}, ports: [{name: "http", containerPort: 8080}],
+       domains: [{host: "pr-12-web.example.com", port: "http"}],
+       secrets: [{name: "DB_PASS", value: $p}, {name: "VAULT", from: {provider: "bella", path: "p/x"}}]},
+      {name: "worker", image: "ghcr.io/acme/worker:staging"}]}' <<< null)" \
+  "$(posted_json POST "$PREVIEW_DEPLOYS" 0)"
+origin_sent POST "$PREVIEW_DEPLOYS"
+out_has "::warning::The input 'preview-secrets' has EXTRA"
+outputs_has app-id=shop--pr-12--web
+outputs_has mode=preview
+outputs_has preview-environment=pr-12
+outputs_has preview-url=https://pr-12-web.example.com
+outputs_has status=healthy
+summary_has '| Preview address | https://pr-12-web.example.com |'
+summary_has "| Did | opened preview \`pr-12\` from \`staging\` and deployed it |"
+eq "comments listed" 1 "$(count GET "$COMMENTS")"
+eq "comment created" 1 "$(count POST "$COMMENTS")"
+eq "the comment is written with the GitHub token" "Bearer $GHTOKEN" "$(req POST "$COMMENTS" 0 '.headers.authorization')"
+c="$(comment_body POST "$COMMENTS" 0)"
+case "$c" in "$MARKER"*) pass ;; *) fail "the comment starts with the marker" "$c" ;; esac
+case "$c" in *'[https://pr-12-web.example.com](https://pr-12-web.example.com)'*) pass ;; *) fail "the comment has the address as a link" "$c" ;; esac
+case "$c" in *'`healthy`'*) pass ;; *) fail "the comment has the status" "$c" ;; esac
+case "$c" in *'`0123456789ab`'*) pass ;; *) fail "the comment has the 12-character commit" "$c" ;; esac
+case "$c" in *'sign in as `team` with your project'*) pass ;; *) fail "the comment mentions the team password" "$c" ;; esac
+value_hidden "$SECRET1"
+value_hidden "$SECRET2"
+
+echo "-- synchronize: the image replaces the stored one, the comment is edited"
+run_case preview-sync "$(ov "$GH" "$PREVIEW_APP" "$OLD_COMMENT" '{"environments": {"existing": ["pr-12"]}}')" \
+  "${PV[@]}" "GITHUB_EVENT_PATH=$tmp/ev-sync.json"
+exit_is 0
+eq "the source app was not read" 0 "$(count GET '^/v1/apps/shop--staging--web$')"
+eq "environment already there is fine" 1 "$(count POST "$ENVS")"
+out_has "already exists"
+eq "one deploy" 1 "$(count POST "$PREVIEW_DEPLOYS")"
+eq "If-Match is the revision" '"bbbb111122223333"' "$(req POST "$PREVIEW_DEPLOYS" 0 '.headers["if-match"]')"
+eq "image replaced, the rest (domain with Team only, secret name) kept" \
+  "$(jq -S -c --arg i "$IMG" '.services[0].image = $i' <<< "$(jq -c '.apps["shop--pr-12--web"].app' <<< "$PREVIEW_APP")")" \
+  "$(posted_json POST "$PREVIEW_DEPLOYS" 0)"
+eq "no new comment" 0 "$(count POST "$COMMENTS")"
+eq "the comment is edited" 1 "$(count PATCH "$ONE_COMMENT")"
+c="$(comment_body PATCH "$ONE_COMMENT" 0)"
+case "$c" in "$MARKER"*'`healthy`'*) pass ;; *) fail "the edited comment has the marker and the status" "$c" ;; esac
+outputs_has mode=preview
+outputs_has preview-url=https://pr-12-web.example.com
+summary_has "| Did | deployed the pull request's image into preview \`pr-12\` |"
+value_hidden "$SECRET1"
+
+run_case preview-sync-new-domain "$(ov "$GH" "$PREVIEW_APP" "$OLD_COMMENT")" \
+  "${PV[@]}" "GITHUB_EVENT_PATH=$tmp/ev-sync.json" 'CARAVANA_PREVIEW_DOMAIN=new-{pr}.example.com'
+exit_is 0
+eq "the domain is rewritten, the other service has none" \
+  '[{"host":"new-12.example.com","port":"http"}]|null' \
+  "$(req POST "$PREVIEW_DEPLOYS" 0 '.body | fromjson | ([.services[0].domains] | tostring) + "|" + (.services[1].domains | tostring)' | sed 's/^\[\(.*\)\]|/\1|/')"
+outputs_has preview-url=https://new-12.example.com
+
+echo "-- opened with no preview domain: no address at all"
+run_case preview-no-domain "$(ov "$GH" "$SRC")" "${PV[@]}" CARAVANA_PREVIEW_DOMAIN=
+exit_is 0
+eq "no service has a domain" 0 "$(req POST "$PREVIEW_DEPLOYS" 0 '[.body | fromjson | .services[] | select(.domains)] | length')"
+eq "backup is gone from every service" 0 "$(req POST "$PREVIEW_DEPLOYS" 0 '[.body | fromjson | .services[] | select(.backup)] | length')"
+outputs_has preview-url=
+c="$(comment_body POST "$COMMENTS" 0)"
+case "$c" in *'none (the preview has no domain)'*) pass ;; *) fail "the comment says there is no address" "$c" ;; esac
+case "$c" in *'sign in as'*) fail "the comment mentions a password without a domain" ;; *) pass ;; esac
+
+echo "-- a comment found on a later page is the one edited"
+PAGES="{\"comments_page\": 1, \"comments\": [{\"id\": 1, \"body\": \"a\"}, {\"id\": 2, \"body\": \"b\"}, {\"id\": 77, \"body\": \"$MARKER\"}]}"
+run_case preview-comment-pages "$(ov "$GH" "$SRC" "$PAGES")" "${PV[@]}"
+exit_is 0
+eq "three pages read" 3 "$(count GET "$COMMENTS")"
+eq "the third comment is edited" 1 "$(count PATCH "$ONE_COMMENT")"
+eq "none created" 0 "$(count POST "$COMMENTS")"
+
+echo "-- a deploy that fails says so in the comment, and fails the step"
+run_case preview-failed "$(ov "$GH" "$SRC" '{"deploy": {"final": "failed", "error": "health check never passed"}}')" "${PV[@]}"
+exit_is 1
+out_has "::error::The deploy ended 'failed': health check never passed"
+outputs_has status=failed
+c="$(comment_body POST "$COMMENTS" 0)"
+case "$c" in *'`failed`'*) pass ;; *) fail "the comment says failed" "$c" ;; esac
+
+echo "-- no GitHub token: no comment, a notice"
+run_case preview-no-gh-token "$SRC" "${PV[@]}" CARAVANA_GITHUB_TOKEN=
+exit_is 0
+out_has "::notice::The input 'github-token' is empty"
+eq "no GitHub request" 0 "$(count GET '^/repos/')"
+eq "deployed anyway" 1 "$(count POST "$PREVIEW_DEPLOYS")"
+
+echo "-- GitHub refuses the comment: a warning, not a failure"
+run_case preview-comment-refused "$(ov "$GH" "$SRC" '{"gh_fail": 403}')" "${PV[@]}"
+exit_is 0
+out_has "::warning::The pull request comment was refused (HTTP 403"
+outputs_has status=healthy
+
+echo "-- closed: the app, then the environment, then the comment"
+run_case preview-closed "$(ov "$GH" "$OLD_COMMENT")" "${PV[@]}" CARAVANA_IMAGE= CARAVANA_PREVIEW_SECRETS= "GITHUB_EVENT_PATH=$tmp/ev-closed.json"
+exit_is 0
+eq "no app read" 0 "$(count GET '^/v1/apps/')"
+eq "app deleted" 1 "$(count DELETE '^/v1/apps/shop--pr-12--web$')"
+eq "environment deleted" 1 "$(count DELETE '^/v1/projects/shop/environments/pr-12$')"
+eq "app before environment" "/v1/apps/shop--pr-12--web" "$(jq -r '[.[] | select(.method == "DELETE")][0].path' "$log")"
+eq "no deploy" 0 "$(count POST '/deployments$')"
+eq "comment edited" 1 "$(count PATCH "$ONE_COMMENT")"
+eq "comment text" "$(printf '%s\nPreview closed and removed.' "$MARKER")" "$(comment_body PATCH "$ONE_COMMENT" 0)"
+eq "no comment created" 0 "$(count POST "$COMMENTS")"
+outputs_has mode=preview-closed
+outputs_has preview-environment=pr-12
+outputs_has app-id=shop--pr-12--web
+run_case preview-closed-gone "$(ov "$GH" '{"delete_app": {"status": 404}, "delete_env": {"status": 404}}')" "${PV[@]}" CARAVANA_IMAGE= "GITHUB_EVENT_PATH=$tmp/ev-closed.json"
+exit_is 0
+out_has "was already gone"
+eq "no comment to edit, none created" 0 "$(count POST "$COMMENTS")"
+eq "no comment edited" 0 "$(count PATCH '^/repos/')"
+run_case preview-closed-not-empty "$(ov "$GH" "$OLD_COMMENT" '{"delete_env": {"status": 409}}')" "${PV[@]}" CARAVANA_IMAGE= "GITHUB_EVENT_PATH=$tmp/ev-closed.json"
+exit_is 0
+out_has "::notice::Environment 'pr-12' stays: another app of project 'shop' still has a preview there."
+eq "comment edited all the same" 1 "$(count PATCH "$ONE_COMMENT")"
+run_case preview-closed-refused "$(ov "$GH" '{"delete_app": {"status": 403}}')" "${PV[@]}" CARAVANA_IMAGE= "GITHUB_EVENT_PATH=$tmp/ev-closed.json"
+exit_is 1
+out_has "::error::Caravana answered 403 deleting preview app 'shop--pr-12--web'"
+eq "environment not deleted" 0 "$(count DELETE '/environments/')"
+
+echo "-- the preview limit"
+run_case preview-limit "$(ov "$GH" "$SRC" '{"environments": {"limit": true}}')" "${PV[@]}"
+exit_is 1
+out_has "::error::Caravana answered 409 opening preview environment 'pr-12': preview_limit: project shop has 5 open previews (pr-3, pr-4, pr-7, pr-9, pr-11), its limit; close one or raise the limit (name)"
+eq "no deploy" 0 "$(count POST '/deployments$')"
+eq "no comment" 0 "$(count GET '^/repos/')"
+summary_has "Opening the preview environment was refused (409)"
+
+echo "-- a missing preview secret dies before anything is changed"
+run_case preview-missing-secret "$(ov "$GH" "$SRC")" "${PV[@]}" CARAVANA_PREVIEW_SECRETS=
+exit_is 1
+out_has "::error::The input 'preview-secrets' has no value for: DB_PASS."
+eq "nothing created" 0 "$(count POST '^/v1/')"
+eq "nothing deleted" 0 "$(count DELETE '^/v1/')"
+eq "no GitHub request" 0 "$(count GET '^/repos/')"
+
+echo "-- there is no staging copy to make a preview from"
+run_case preview-no-source "$(ov "$GH" '{"apps": {}}')" "${PV[@]}"
+exit_is 1
+out_has "::error::App web has no staging copy to make a preview from"
+eq "nothing created" 0 "$(count POST '^/v1/')"
+run_case preview-from-other "$(ov "$GH" '{"apps": {}}')" "${PV[@]}" CARAVANA_PREVIEW_FROM=qa
+out_has "App web has no qa copy to make a preview from ('shop--qa--web' does not exist)"
+
+echo "-- a fork gets no secrets, so no preview"
+run_case preview-fork '{}' "${PV[@]}" CARAVANA_TOKEN= CARAVANA_GITHUB_TOKEN= "GITHUB_EVENT_PATH=$tmp/ev-fork.json"
+exit_is 0
+out_has "::notice::Pull request #12 comes from a fork"
+no_requests
+run_case preview-fork-other-action '{}' "${PV[@]}" CARAVANA_TOKEN= "GITHUB_EVENT_PATH=$tmp/ev-fork.json"
+exit_is 0
+no_requests
+run_case preview-other-action '{}' "${PV[@]}" "GITHUB_EVENT_PATH=$tmp/ev-labeled.json"
+exit_is 0
+out_has "::notice::A pull request 'labeled' event makes no preview change"
+no_requests
+
+echo "-- preview inputs that are refused before any request"
+bad_input preview-value "'preview'" CARAVANA_PREVIEW=yes
+bad_input preview-app "'app' can't be used with 'preview'" "${PV[@]}" CARAVANA_APP=web
+bad_input preview-environment "'environment' can't be used with 'preview'" "${PV[@]}" CARAVANA_ENVIRONMENT=staging
+bad_input preview-promote "'promote' can't be used with 'preview'" "${PV[@]}" CARAVANA_PROMOTE=production
+bad_input preview-definition "'definition' can't be used with 'preview'" "${PV[@]}" "CARAVANA_DEFINITION=$tmp/def.json"
+bad_input preview-no-project "'project' is empty" "${PV[@]}" CARAVANA_PROJECT=
+bad_input preview-no-name "'name' is empty" "${PV[@]}" CARAVANA_NAME=
+bad_input preview-wait "needs 'wait' to be true" "${PV[@]}" CARAVANA_WAIT=false
+bad_input preview-no-image "'image' is empty" "${PV[@]}" CARAVANA_IMAGE=
+bad_input preview-from-name "'preview-from'" "${PV[@]}" CARAVANA_PREVIEW_FROM=Staging
+bad_input preview-domain-bad "'preview-domain'" "${PV[@]}" 'CARAVANA_PREVIEW_DOMAIN=pr-{pr}_web.example.com'
+bad_input preview-secret-no-equals "'preview-secrets' has a line without '='" "${PV[@]}" CARAVANA_PREVIEW_SECRETS=justaname
+bad_input preview-secret-name "'preview-secrets' has a name" "${PV[@]}" 'CARAVANA_PREVIEW_SECRETS=1BAD=x'
+bad_input preview-secret-empty "gives no value for DB_PASS" "${PV[@]}" 'CARAVANA_PREVIEW_SECRETS=DB_PASS='
+bad_input preview-gh-token-chars "'github-token'" "${PV[@]}" 'CARAVANA_GITHUB_TOKEN=ghs_a"b'
+bad_input preview-wrong-event "this run is a 'push' event" "${PV[@]}" GITHUB_EVENT_NAME=push
+bad_input preview-no-number "no pull request number" "${PV[@]}" "GITHUB_EVENT_PATH=$tmp/ev-nonumber.json"
+run_case preview-closed-needs-no-image-or-secrets '{}' "${PV[@]}" CARAVANA_IMAGE= CARAVANA_PREVIEW_SECRETS= CARAVANA_PREVIEW_DOMAIN= "GITHUB_EVENT_PATH=$tmp/ev-closed.json"
+exit_is 0
+eq "closed still deletes" 1 "$(count DELETE '^/v1/apps/shop--pr-12--web$')"
+
+echo "-- the target service of a preview"
+run_case preview-two-services-no-service "$(ov "$GH" "$SRC")" "${PV[@]}" CARAVANA_SERVICE=
+exit_is 1
+out_has "App 'shop--pr-12--web' has 2 services (web, worker): give the input 'service'"
+eq "nothing created" 0 "$(count POST '^/v1/')"
 
 echo "== the token in the log"
 # A token no real run would have, to prove masking and stdin are not luck of

@@ -56,6 +56,26 @@ inputs:
     description: Fail the step when a newer deploy replaced this one.
     required: false
     default: "false"
+  preview:
+    description: "Pull request previews: \"true\" gives the pull request its own environment (pr-<number>) with a copy of the app, and removes it when the pull request closes. Needs project and name, and a pull_request event."
+    required: false
+    default: "false"
+  preview-from:
+    description: The environment whose app is copied into a new preview.
+    required: false
+    default: staging
+  preview-domain:
+    description: "The preview's host, with {pr} for the pull request number, for example pr-{pr}-web.example.com. Empty: the preview has no domain."
+    required: false
+    default: ""
+  preview-secrets:
+    description: "Lines NAME=value: the values of the copied app's plain secrets (a preview can't read staging's). Each value is masked."
+    required: false
+    default: ""
+  github-token:
+    description: The token used to write the pull request comment. Empty means no comment.
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   app-id:
@@ -77,8 +97,14 @@ outputs:
     description: The promotion's status, when promote is set.
     value: ${{ steps.deploy.outputs.promotion-status }}
   mode:
-    description: What the step did - define (the app had no definition and got one from `definition`), replace-image, redeploy (as stored) or promote-only.
+    description: What the step did - define (the app had no definition and got one from `definition`), replace-image, redeploy (as stored), promote-only, or in preview mode preview or preview-closed.
     value: ${{ steps.deploy.outputs.mode }}
+  preview-environment:
+    description: The preview's environment (pr-<number>), in preview mode.
+    value: ${{ steps.deploy.outputs.preview-environment }}
+  preview-url:
+    description: The preview's address (https://<host>) in preview mode; empty when the preview has no domain.
+    value: ${{ steps.deploy.outputs.preview-url }}
 
 runs:
   using: composite
@@ -99,4 +125,9 @@ runs:
         CARAVANA_TIMEOUT: ${{ inputs.timeout }}
         CARAVANA_PROMOTE: ${{ inputs.promote }}
         CARAVANA_FAIL_ON_SUPERSEDED: ${{ inputs.fail-on-superseded }}
+        CARAVANA_PREVIEW: ${{ inputs.preview }}
+        CARAVANA_PREVIEW_FROM: ${{ inputs.preview-from }}
+        CARAVANA_PREVIEW_DOMAIN: ${{ inputs.preview-domain }}
+        CARAVANA_PREVIEW_SECRETS: ${{ inputs.preview-secrets }}
+        CARAVANA_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: '"$GITHUB_ACTION_PATH/caravana-deploy.sh"'
