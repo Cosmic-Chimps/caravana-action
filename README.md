@@ -160,6 +160,31 @@ same job right after deploying, add `promote: production` to the staging step in
 In that case the outputs `deployment-id`, `status` and `job-version` are empty and `promotion-id`
 and `promotion-status` are set.
 
+## A static site
+
+A landing page, an exported docs folder or a front end's `dist/` doesn't need an image. Build it in
+the workflow and give the folder (or one `.html` file, or a `.zip`) as `site`:
+
+```yaml
+      - run: npm ci && npm run build
+      - uses: Cosmic-Chimps/caravana-action@v1
+        with:
+          url: https://caravana.example.com
+          token: ${{ secrets.CARAVANA_TOKEN }}
+          project: shop
+          environment: staging
+          name: landing
+          site: dist
+          single-page: true   # a router in the browser takes every path
+          promote: production
+```
+
+Caravana keeps the site in one of its backup destinations and serves it with Caddy, so the
+installation needs a backup destination, and Caravana 0.24 or later. The first upload makes the app
+(with no domain: add one in the console); later uploads replace the site and keep the app's other
+settings. Each upload is a deploy like an image's: it can be rolled back and promoted, and a deploy
+token for the app may make it. At most 50 MB once packed.
+
 ## A preview for every pull request
 
 With `preview: true` the action gives each pull request its own environment, `pr-<number>`, and
@@ -236,6 +261,8 @@ with previews (API 0.54).
 | `image` | no | | The image to deploy, best pinned by digest. Without it, the stored app is deployed again. |
 | `service` | no | | Which service gets the image. Needed when the app has more than one. |
 | `definition` | no | | Path to a JSON file holding the app. Used when the app is missing or has no definition. |
+| `site` | no | | A static site to upload instead of an image: an `.html` file, a `.zip`, a `.tar.gz`, or a folder (packed into a tar.gz). See [A static site](#a-static-site). Refuses `image`, `definition` and `preview`. |
+| `single-page` | no | | With `site`: `true` serves `/index.html` for every path the site has no file for, `false` turns that off. Empty keeps the app's choice. |
 | `wait` | no | `true` | Wait for the deployment to end. `false` prints the deployment ID and finishes. |
 | `timeout` | no | `600` | Seconds to wait for a deployment (and again for a promotion). Caravana carries on after a timeout. |
 | `promote` | no | | An environment of the app's project to promote to. With `image` or `definition`, the deployment is made first and promoted once healthy; alone, nothing is deployed and the newest healthy deployment is promoted. Needs `wait: true`. |

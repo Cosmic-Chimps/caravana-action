@@ -13,6 +13,11 @@
 #   CARAVANA_IMAGE        the image to deploy, e.g. ghcr.io/owner/app@sha256:...
 #   CARAVANA_SERVICE      which service gets the image (needed with several)
 #   CARAVANA_DEFINITION   path to a JSON file with an App, to define the app
+#   CARAVANA_SITE         a static site to upload: an .html file, a .zip, a .tar.gz
+#                         or a folder (packed into a tar.gz); Caravana 0.24 or later
+#   CARAVANA_SINGLE_PAGE  with CARAVANA_SITE: "true" serves /index.html for every
+#                         path the site has no file for, "false" turns that off,
+#                         empty keeps the app's choice
 #   CARAVANA_WAIT         "true" (default) waits for the rollout; "false" does not
 #   CARAVANA_TIMEOUT      seconds to wait (default 600)
 #   CARAVANA_PROMOTE      an environment to promote to once healthy
@@ -61,6 +66,8 @@ NAME="${CARAVANA_NAME:-}"
 IMAGE="${CARAVANA_IMAGE:-}"
 SERVICE="${CARAVANA_SERVICE:-}"
 DEFINITION="${CARAVANA_DEFINITION:-}"
+SITE="${CARAVANA_SITE:-}"
+SINGLE_PAGE="${CARAVANA_SINGLE_PAGE:-}"
 WAIT="${CARAVANA_WAIT:-true}"
 TIMEOUT="${CARAVANA_TIMEOUT:-600}"
 PROMOTE="${CARAVANA_PROMOTE:-}"
@@ -247,6 +254,41 @@ if [ -n "$PROMOTE" ]; then
   valid_name promote "$PROMOTE"
   [ "$WAIT" = true ] || die "The input 'promote' needs 'wait' to be true: a promotion starts from a healthy deployment."
 fi
+# A static site (Caravana feature 064): the file is sent as it is; a folder is
+# packed into a tar.gz. Caravana checks every entry and refuses links naming
+# them, so nothing more is checked here than what makes a request at all.
+SITE_FILE=""
+SITE_TYPE=""
+SITE_MAX=$((50 * 1024 * 1024))
+if [ -n "$SITE" ]; then
+  [ -z "$IMAGE" ]      || die "Give the input 'site' or 'image', not both: a static site has no image of its own."
+  [ -z "$DEFINITION" ] || die "Give the input 'site' or 'definition', not both: the site is the app's definition."
+  [ "$PREVIEW" != true ] || die "The input 'site' can't be used with 'preview' yet: upload the site to a staging app and promote it."
+  if [ -d "$SITE" ]; then
+    SITE_FILE="$work/site.tar.gz"
+    tar -czf "$SITE_FILE" -C "$SITE" . 2> "$work/tar.err" ||
+      die "The input 'site' ('$SITE') could not be packed: $(head -c 200 "$work/tar.err")."
+    SITE_TYPE=application/gzip
+  elif [ -f "$SITE" ]; then
+    SITE_FILE="$SITE"
+    case "$(printf '%s' "$SITE" | tr '[:upper:]' '[:lower:]')" in
+      *.html|*.htm) SITE_TYPE=text/html ;;
+      *.zip) SITE_TYPE=application/zip ;;
+      *.tar.gz|*.tgz) SITE_TYPE=application/gzip ;;
+      *) die "The input 'site' ('$SITE') must be an .html file, a .zip, a .tar.gz or a folder." ;;
+    esac
+  else
+    die "The input 'site' ('$SITE') is not a file or a folder."
+  fi
+  site_bytes="$(wc -c < "$SITE_FILE" | tr -d ' ')"
+  if [ "$site_bytes" -gt "$SITE_MAX" ]; then
+    die "The site is $((site_bytes / 1024 / 1024)) MB packed; Caravana takes at most 50 MB."
+  fi
+  case "$SINGLE_PAGE" in ''|true|false) ;; *) die "The input 'single-page' must be 'true', 'false' or empty (got '$SINGLE_PAGE')." ;; esac
+elif [ -n "$SINGLE_PAGE" ]; then
+  die "The input 'single-page' needs the input 'site'."
+fi
+
 if [ -n "$DEFINITION" ]; then
   [ -f "$DEFINITION" ] || die "The input 'definition' ('$DEFINITION') is not a file."
   jq -e 'type == "object"' "$DEFINITION" > /dev/null 2>&1 ||
@@ -692,7 +734,7 @@ preview_definition() {
 # ----------------------------------------------------------- the deploy
 
 payload="$work/payload.json"
-mode=""            # replace-image | define | redeploy | promote-only
+mode=""            # replace-image | define | redeploy | promote-only | upload-site
 
 # A preview that isn't there yet (or has no definition) is made from the app
 # of the 'preview-from' environment; one that is there only gets the image.
@@ -700,7 +742,11 @@ if [ "$PREVIEW" = true ] && [ "$app_defined" != true ]; then
   preview_definition
 fi
 
-if [ -n "$PROMOTE" ] && [ -z "$IMAGE" ] && [ -z "$DEFINITION" ]; then
+if [ -n "$SITE" ]; then
+  # A site is uploaded whole: a new app is made from it, a site app takes it
+  # as its new version. Caravana refuses an app that serves something else.
+  mode=upload-site
+elif [ -n "$PROMOTE" ] && [ -z "$IMAGE" ] && [ -z "$DEFINITION" ]; then
   # Only a promotion: nothing is deployed first, so what runs in the target is
   # exactly what the source's newest healthy deployment pinned. Caravana refuses
   # when that deployment is not healthy.
@@ -738,6 +784,7 @@ else
     replace-image) add_summary "| Did | deployed a new image into the stored app |" ;;
     define)        add_summary "| Did | defined the app from \`$DEFINITION\` and deployed it |" ;;
     redeploy)      add_summary "| Did | redeployed the app as stored |" ;;
+    upload-site)   add_summary "| Did | uploaded the static site \`$SITE\` and deployed it |" ;;
     promote-only)  add_summary "| Did | promoted only, without deploying first |" ;;
   esac
 fi
@@ -775,6 +822,16 @@ send_deploy() {
       call_or_die POST "$path" -H 'Content-Type: application/json' \
         ${origin_args[@]+"${origin_args[@]}"} --data-binary ''
       ;;
+    upload-site)
+      local query="" condition
+      if [ -n "$SINGLE_PAGE" ]; then query="?singlePage=$SINGLE_PAGE"; fi
+      # If-Match for an app that exists (quoted, as getApp's ETag gives it),
+      # If-None-Match: * for a new one, so a race never replaces another app.
+      if [ "$app_exists" = true ]; then condition="If-Match: \"$revision\""; else condition="If-None-Match: *"; fi
+      # An upload of 50 MB may take longer than the minute a call has.
+      call_or_die PUT "/v1/apps/$APP_ID/site$query" -H "Content-Type: $SITE_TYPE" -H "$condition" \
+        ${origin_args[@]+"${origin_args[@]}"} --max-time 600 --data-binary "@$SITE_FILE"
+      ;;
   esac
 }
 
@@ -784,6 +841,7 @@ if [ "$mode" != promote-only ]; then
     replace-image) echo "Deploying image $IMAGE (the app's other settings stay as stored)." ;;
     define)        echo "App '$APP_ID' has no definition yet; defining it from $DEFINITION." ;;
     redeploy)      echo "No image given: redeploying app '$APP_ID' as stored (tags are looked up again)." ;;
+    upload-site)   echo "Uploading the static site $SITE to app '$APP_ID'." ;;
   esac
 
   if [ "$PREVIEW" = true ]; then
@@ -797,7 +855,11 @@ if [ "$mode" != promote-only ]; then
   fi
 
   send_deploy
-  if [ "$HTTP_CODE" = 412 ] && [ "$(error_code)" = app_changed ] && [ "$mode" = replace-image ]; then
+  if [ "$HTTP_CODE" = 412 ] && [ "$(error_code)" = app_changed ] && [ "$mode" = upload-site ]; then
+    echo "The app changed since it was read; reading it again and retrying once."
+    read_app
+    send_deploy
+  elif [ "$HTTP_CODE" = 412 ] && [ "$(error_code)" = app_changed ] && [ "$mode" = replace-image ]; then
     echo "The app changed since it was read; reading it again and retrying once."
     read_app
     if [ "$app_defined" != true ]; then

@@ -930,6 +930,59 @@ exit_is 1
 out_has "App 'shop--pr-12--web' has 2 services (web, worker): give the input 'service'"
 eq "nothing created" 0 "$(count POST '^/v1/')"
 
+echo "== static sites"
+SITEPATH='^/v1/apps/[^/]+/site'
+SITEAPP='{"app": {"defined": true, "revision": "0123456789abcdef", "app": {"id": "landing", "source": {"kind": "site"},
+  "services": [{"name": "web", "image": "caddy@sha256:'"$(printf 'e%.0s' $(seq 1 64))"'"}]}}}'
+printf '<!doctype html><title>x</title>' > "$tmp/landing.html"
+mkdir -p "$tmp/dist/assets"
+printf '<!doctype html>' > "$tmp/dist/index.html"
+printf 'body{}' > "$tmp/dist/assets/app.css"
+printf 'x' > "$tmp/notes.txt"
+
+run_case site-new-html '{"app": null}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 0
+outputs_has mode=upload-site
+outputs_has status=healthy
+eq "one upload" 1 "$(count PUT "$SITEPATH")"
+eq "content type" text/html "$(req PUT "$SITEPATH" 0 '.headers["content-type"]')"
+eq "a create" '*' "$(req PUT "$SITEPATH" 0 '.headers["if-none-match"]')"
+eq "the file as it is" "$(wc -c < "$tmp/landing.html" | tr -d ' ')" "$(req PUT "$SITEPATH" 0 '.bytes')"
+origin_sent PUT "$SITEPATH"
+summary_has "uploaded the static site"
+
+run_case site-folder-existing "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" CARAVANA_SINGLE_PAGE=true
+exit_is 0
+eq "content type" application/gzip "$(req PUT "$SITEPATH" 0 '.headers["content-type"]')"
+eq "an edit" '"0123456789abcdef"' "$(req PUT "$SITEPATH" 0 '.headers["if-match"]')"
+eq "single page asked" "/v1/apps/landing/site?singlePage=true" "$(req PUT "$SITEPATH" 0 '.path')"
+
+run_case site-stale-once "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") <(printf '{"site": {"stale_once": 1}}'))" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 0
+eq "two uploads" 2 "$(count PUT "$SITEPATH")"
+eq "the new revision" '"fedcba9876543210"' "$(req PUT "$SITEPATH" -1 '.headers["if-match"]')"
+
+run_case site-refused "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
+  <(printf '{"site": {"post_error": {"status": 422, "error": {"code": "site_refused", "message": "\\"../x\\" climbs out of the site'"'"'s folder.", "field": "site"}}}}'))" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 1
+out_has "site_refused"
+
+run_case site-and-image '{}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" "CARAVANA_IMAGE=$IMG"
+exit_is 1
+out_has "Give the input 'site' or 'image', not both"
+no_requests
+
+run_case site-wrong-kind '{}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/notes.txt"
+exit_is 1
+out_has "must be an .html file, a .zip, a .tar.gz or a folder"
+no_requests
+
+run_case site-single-page-alone '{}' CARAVANA_APP=landing CARAVANA_SINGLE_PAGE=true
+exit_is 1
+out_has "The input 'single-page' needs the input 'site'."
+
 echo "== the token in the log"
 # A token no real run would have, to prove masking and stdin are not luck of
 # the default: characters a Caravana token can contain, shell-hostile ones too.

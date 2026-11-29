@@ -43,6 +43,7 @@ Scenario keys (all optional; see test/run.sh for the defaults):
                    header (an absolute URL) points at the next page
   gh_fail          status: every comment write answers this instead
 """
+import hashlib
 import json
 import os
 import re
@@ -66,6 +67,7 @@ APP_PATH = re.compile(r"^/v1/apps/([^/]+)$")
 DEPLOYMENTS_PATH = re.compile(r"^/v1/apps/([^/]+)/deployments$")
 DEPLOYMENT_PATH = re.compile(r"^/v1/apps/([^/]+)/deployments/([^/]+)$")
 PROMOTE_PATH = re.compile(r"^/v1/apps/([^/]+)/promote$")
+SITE_PATH = re.compile(r"^/v1/apps/([^/?]+)/site(\?.*)?$")
 ENVIRONMENTS_PATH = re.compile(r"^/v1/projects/([^/]+)/environments$")
 ENVIRONMENT_PATH = re.compile(r"^/v1/projects/([^/]+)/environments/([^/]+)$")
 COMMENTS_PATH = re.compile(r"^/repos/([^/]+/[^/]+)/issues/(\d+)/comments$")
@@ -107,14 +109,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_any(self):
         length = int(self.headers.get("Content-Length") or 0)
-        raw_body = self.rfile.read(length).decode() if length else ""
+        data = self.rfile.read(length) if length else b""
+        # A site upload is binary: the log keeps its size and SHA-256, and the
+        # routes get text only for the JSON calls.
+        raw_body = data.decode("utf-8", "replace")
+        entry = {
+            "method": self.command,
+            "path": self.path,
+            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "body": raw_body,
+        }
+        if SITE_PATH.match(self.path):
+            entry["body"] = ""
+            entry["bytes"] = len(data)
+            entry["sha256"] = hashlib.sha256(data).hexdigest()
         with lock:
-            log.append({
-                "method": self.command,
-                "path": self.path,
-                "headers": {k.lower(): v for k, v in self.headers.items()},
-                "body": raw_body,
-            })
+            log.append(entry)
             with open(log_file + ".tmp", "w") as f:
                 json.dump(log, f)
             os.replace(log_file + ".tmp", log_file)
@@ -140,6 +150,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.get_deployment(m.group(1), m.group(2))
         if (m := DEPLOYMENTS_PATH.match(path)) and self.command == "POST":
             return self.post_deploy(m.group(1), raw_body)
+        if (m := SITE_PATH.match(path)) and self.command == "PUT":
+            return self.put_site(m.group(1))
         if (m := PROMOTE_PATH.match(path)) and self.command == "POST":
             return self.post_promote(m.group(1), raw_body)
         if (m := APP_PATH.match(path)) and self.command == "GET":
@@ -276,6 +288,41 @@ class Handler(BaseHTTPRequestHandler):
                                "transient": cfg.get("transient_503", 0)}
         body = self.deployment_body(dep_id, app_id, cfg.get("initial", "pending"), cfg, digests)
         return self.reply(202, body, {"Location": self.location(app_id, dep_id, cfg)})
+
+    def put_site(self, app_id):
+        cfg = scenario.get("site", {})
+        apps = scenario.get("apps")
+        rec = apps.get(app_id) if apps is not None else scenario.get("app")
+        if cfg.get("post_error"):
+            return self.reply_error(cfg["post_error"])
+        if self.headers.get("Content-Type") not in ("text/html", "application/zip", "application/gzip"):
+            return self.reply(415, error_body("unsupported_media_type", "request body must be a page or an archive"))
+        if_match = self.headers.get("If-Match")
+        if_none = self.headers.get("If-None-Match")
+        if if_none is not None:
+            if if_none != "*":
+                return self.reply(400, error_body("invalid_field", "must be *", "If-None-Match"))
+            if rec is not None:
+                return self.reply(409, error_body("app_exists", "app %r exists" % app_id))
+        if if_match is not None:
+            if len(if_match) < 2 or not (if_match.startswith('"') and if_match.endswith('"')):
+                return self.reply(400, error_body("invalid_field", "must be one quoted revision", "If-Match"))
+            if rec is None:
+                return self.reply(404, error_body("app_not_found", "no app %r" % app_id))
+            if cfg.get("stale_once", 0) > 0:
+                cfg["stale_once"] -= 1
+                rec["revision"] = "fedcba9876543210"
+                return self.reply(412, error_body("app_changed", "the app changed since you read it"))
+            if if_match[1:-1] != rec.get("revision", "0123456789abcdef"):
+                return self.reply(412, error_body("app_changed", "the app changed since you read it"))
+        counter["deploy"] += 1
+        dep_id = "dep%d" % counter["deploy"]
+        digests = {"web": "caddy@sha256:" + "e" * 64}
+        dcfg = scenario.get("deploy", {})
+        deployments[dep_id] = {"kind": "deploy", "app_id": app_id, "reads": 0, "digests": digests,
+                               "transient": dcfg.get("transient_503", 0)}
+        body = self.deployment_body(dep_id, app_id, dcfg.get("initial", "pending"), dcfg, digests)
+        return self.reply(202, body, {"Location": self.location(app_id, dep_id, dcfg)})
 
     def post_promote(self, app_id, raw_body):
         cfg = scenario.get("promote", {})

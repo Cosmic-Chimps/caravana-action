@@ -40,6 +40,14 @@ inputs:
     description: Path to a JSON file holding the app, used when the app does not exist yet or has no definition.
     required: false
     default: ""
+  site:
+    description: "A static site to upload instead of an image: an .html file, a .zip, a .tar.gz, or a folder such as dist (packed into a tar.gz). Needs Caravana 0.24 or later and a backup destination, where Caravana keeps the site."
+    required: false
+    default: ""
+  single-page:
+    description: "With site: \"true\" serves /index.html for every path the site has no file for (a single-page app), \"false\" turns that off, empty keeps the app's choice."
+    required: false
+    default: ""
   wait:
     description: Wait for the deployment to end. "false" prints the deployment ID and finishes.
     required: false
@@ -97,7 +105,7 @@ outputs:
     description: The promotion's status, when promote is set.
     value: ${{ steps.deploy.outputs.promotion-status }}
   mode:
-    description: What the step did - define (the app had no definition and got one from `definition`), replace-image, redeploy (as stored), promote-only, or in preview mode preview or preview-closed.
+    description: What the step did - define (the app had no definition and got one from `definition`), replace-image, redeploy (as stored), promote-only, upload-site, or in preview mode preview or preview-closed.
     value: ${{ steps.deploy.outputs.mode }}
   preview-environment:
     description: The preview's environment (pr-<number>), in preview mode.
@@ -121,6 +129,8 @@ runs:
         CARAVANA_IMAGE: ${{ inputs.image }}
         CARAVANA_SERVICE: ${{ inputs.service }}
         CARAVANA_DEFINITION: ${{ inputs.definition }}
+        CARAVANA_SITE: ${{ inputs.site }}
+        CARAVANA_SINGLE_PAGE: ${{ inputs.single-page }}
         CARAVANA_WAIT: ${{ inputs.wait }}
         CARAVANA_TIMEOUT: ${{ inputs.timeout }}
         CARAVANA_PROMOTE: ${{ inputs.promote }}
