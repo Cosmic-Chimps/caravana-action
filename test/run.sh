@@ -992,13 +992,13 @@ out_has "The input 'single-page' needs the input 'site'."
 
 echo "-- the site's backup destination"
 run_case site-destination-and-single-page "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" \
-  CARAVANA_SINGLE_PAGE=true CARAVANA_SITE_DESTINATION=archive-2.s3
+  CARAVANA_SINGLE_PAGE=true CARAVANA_SITE_DESTINATION=archive-2
 exit_is 0
-eq "both in the query" "/v1/apps/landing/site?singlePage=true&destination=archive-2.s3" "$(req PUT "$SITEPATH" 0 '.path')"
+eq "both in the query" "/v1/apps/landing/site?singlePage=true&destination=archive-2" "$(req PUT "$SITEPATH" 0 '.path')"
 
-run_case site-destination-alone "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" CARAVANA_SITE_DESTINATION=archive_2
+run_case site-destination-alone "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" CARAVANA_SITE_DESTINATION=archive-b
 exit_is 0
-eq "destination only" "/v1/apps/landing/site?destination=archive_2" "$(req PUT "$SITEPATH" 0 '.path')"
+eq "destination only" "/v1/apps/landing/site?destination=archive-b" "$(req PUT "$SITEPATH" 0 '.path')"
 
 run_case site-destination-without-site '{}' CARAVANA_APP=landing CARAVANA_SITE_DESTINATION=archive
 exit_is 1
@@ -1008,6 +1008,11 @@ no_requests
 run_case site-destination-bad-value '{}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" 'CARAVANA_SITE_DESTINATION=a b&c=d'
 exit_is 1
 out_has "The input 'site-destination' ('a b&c=d') must be the name of a backup destination"
+no_requests
+
+run_case site-destination-uppercase '{}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" CARAVANA_SITE_DESTINATION=Archive.S3
+exit_is 1
+out_has "The input 'site-destination' ('Archive.S3') must be the name of a backup destination: 1 to 32 lowercase letters"
 no_requests
 
 echo "-- site and preview"
@@ -1036,7 +1041,7 @@ run_case site-no-backup-destination "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEA
   <(printf '{"site": {"post_error": {"status": 409, "error": {"code": "no_backup_destination", "message": "no backup destination is set"}}}}'))" \
   CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
 exit_is 1
-out_has "::error::Caravana answered 409 deploying app 'landing': no_backup_destination: no backup destination is set Add a backup destination in Caravana (Settings > Backup storage)"
+out_has "::error::Caravana answered 409 deploying app 'landing': no_backup_destination: no backup destination is set - Add a backup destination in Caravana (Settings > Backup storage)"
 summary_has "The deploy was refused (409): no_backup_destination: no backup destination is set"
 summary_has "Add a backup destination in Caravana (Settings > Backup storage)"
 eq "one upload, no retry" 1 "$(count PUT "$SITEPATH")"

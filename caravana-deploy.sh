@@ -293,10 +293,10 @@ if [ -n "$SITE" ]; then
     die "The site is $((site_bytes / 1024 / 1024)) MB packed; Caravana takes at most 50 MB."
   fi
   case "$SINGLE_PAGE" in ''|true|false) ;; *) die "The input 'single-page' must be 'true', 'false' or empty (got '$SINGLE_PAGE')." ;; esac
-  # Caravana's rule for a destination's name isn't known here, so this only
-  # keeps the query string honest: letters, digits, '.', '_' and '-'.
-  if [ -n "$SITE_DESTINATION" ] && ! printf '%s' "$SITE_DESTINATION" | grep -Eq '^[A-Za-z0-9._-]+$'; then
-    die "The input 'site-destination' ('$SITE_DESTINATION') must be the name of a backup destination: letters, digits, '.', '_' and '-'."
+  # Caravana's rule for a destination's name (validateDestination), which also
+  # keeps the query string free of anything that needs escaping.
+  if [ -n "$SITE_DESTINATION" ] && ! printf '%s' "$SITE_DESTINATION" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'; then
+    die "The input 'site-destination' ('$SITE_DESTINATION') must be the name of a backup destination: 1 to 32 lowercase letters, digits or '-', starting and ending with a letter or digit."
   fi
 else
   [ -z "$SINGLE_PAGE" ]      || die "The input 'single-page' needs the input 'site'."
@@ -417,7 +417,7 @@ fail_http() {
         die "The app is stopped: start it first (Caravana said $(describe_error))."
       fi
       hint="$(refusal_hint)"
-      die "Caravana answered $HTTP_CODE $1: $(describe_error)${hint:+ $hint}"
+      die "Caravana answered $HTTP_CODE $1: $(describe_error)${hint:+ - $hint}"
       ;;
   esac
 }
@@ -428,7 +428,7 @@ fail_http() {
 refused() {
   local hint
   hint="$(refusal_hint)"
-  summary_note="$1 was refused ($HTTP_CODE): $(describe_error)${hint:+ $hint}"
+  summary_note="$1 was refused ($HTTP_CODE): $(describe_error)${hint:+ - $hint}"
   write_summary
   fail_http "$2"
 }
