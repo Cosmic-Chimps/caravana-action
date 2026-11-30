@@ -18,6 +18,9 @@
 #   CARAVANA_SINGLE_PAGE  with CARAVANA_SITE: "true" serves /index.html for every
 #                         path the site has no file for, "false" turns that off,
 #                         empty keeps the app's choice
+#   CARAVANA_SITE_DESTINATION  with CARAVANA_SITE: the name of the Caravana backup
+#                         destination to keep the site in; empty lets Caravana
+#                         choose (changing it needs a token with maintain)
 #   CARAVANA_WAIT         "true" (default) waits for the rollout; "false" does not
 #   CARAVANA_TIMEOUT      seconds to wait (default 600)
 #   CARAVANA_PROMOTE      an environment to promote to once healthy
@@ -68,6 +71,7 @@ SERVICE="${CARAVANA_SERVICE:-}"
 DEFINITION="${CARAVANA_DEFINITION:-}"
 SITE="${CARAVANA_SITE:-}"
 SINGLE_PAGE="${CARAVANA_SINGLE_PAGE:-}"
+SITE_DESTINATION="${CARAVANA_SITE_DESTINATION:-}"
 WAIT="${CARAVANA_WAIT:-true}"
 TIMEOUT="${CARAVANA_TIMEOUT:-600}"
 PROMOTE="${CARAVANA_PROMOTE:-}"
@@ -188,6 +192,9 @@ valid_name() {
 # refused, each by name.
 preview_host=""
 if [ "$PREVIEW" = true ]; then
+  # First, so a site never meets another refusal (the missing image, say) on its
+  # way to this one, whatever the pull request event is.
+  [ -z "$SITE" ]         || die "The input 'site' can't be used with 'preview' yet: upload the site to a staging app and promote it."
   [ -z "$APP_INPUT" ]    || die "The input 'app' can't be used with 'preview': give 'project' and 'name' (the environment is pr-$PR_NUMBER)."
   [ -z "$ENVIRONMENT" ]  || die "The input 'environment' can't be used with 'preview': the preview's environment is pr-$PR_NUMBER."
   [ -z "$PROMOTE" ]      || die "The input 'promote' can't be used with 'preview': a preview is not promoted."
@@ -263,10 +270,11 @@ SITE_MAX=$((50 * 1024 * 1024))
 if [ -n "$SITE" ]; then
   [ -z "$IMAGE" ]      || die "Give the input 'site' or 'image', not both: a static site has no image of its own."
   [ -z "$DEFINITION" ] || die "Give the input 'site' or 'definition', not both: the site is the app's definition."
-  [ "$PREVIEW" != true ] || die "The input 'site' can't be used with 'preview' yet: upload the site to a staging app and promote it."
   if [ -d "$SITE" ]; then
     SITE_FILE="$work/site.tar.gz"
-    tar -czf "$SITE_FILE" -C "$SITE" . 2> "$work/tar.err" ||
+    # COPYFILE_DISABLE: macOS's tar would add ._* entries (AppleDouble metadata),
+    # which Caravana skips with a warning. GNU tar ignores it.
+    COPYFILE_DISABLE=1 tar -czf "$SITE_FILE" -C "$SITE" . 2> "$work/tar.err" ||
       die "The input 'site' ('$SITE') could not be packed: $(head -c 200 "$work/tar.err")."
     SITE_TYPE=application/gzip
   elif [ -f "$SITE" ]; then
@@ -285,8 +293,14 @@ if [ -n "$SITE" ]; then
     die "The site is $((site_bytes / 1024 / 1024)) MB packed; Caravana takes at most 50 MB."
   fi
   case "$SINGLE_PAGE" in ''|true|false) ;; *) die "The input 'single-page' must be 'true', 'false' or empty (got '$SINGLE_PAGE')." ;; esac
-elif [ -n "$SINGLE_PAGE" ]; then
-  die "The input 'single-page' needs the input 'site'."
+  # Caravana's rule for a destination's name isn't known here, so this only
+  # keeps the query string honest: letters, digits, '.', '_' and '-'.
+  if [ -n "$SITE_DESTINATION" ] && ! printf '%s' "$SITE_DESTINATION" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+    die "The input 'site-destination' ('$SITE_DESTINATION') must be the name of a backup destination: letters, digits, '.', '_' and '-'."
+  fi
+else
+  [ -z "$SINGLE_PAGE" ]      || die "The input 'single-page' needs the input 'site'."
+  [ -z "$SITE_DESTINATION" ] || die "The input 'site-destination' needs the input 'site'."
 fi
 
 if [ -n "$DEFINITION" ]; then
@@ -380,8 +394,21 @@ describe_error() {
 
 error_code() { jq -r '.error.code // ""' "$body" 2> /dev/null || true; }
 
+# refusal_hint: what to do about the refusals that have a fix (empty for the
+# others).
+refusal_hint() {
+  case "$(error_code)" in
+    site_refused) echo "Fix the entry of the site that Caravana names, then run the step again." ;;
+    no_backup_destination) echo "Add a backup destination in Caravana (Settings > Backup storage): Caravana keeps sites there." ;;
+    site_store_unavailable) echo "The backup destination did not take the archive: check it in Caravana, then run the step again." ;;
+    site_archive_missing) echo "The archive this deploy needs is no longer kept: upload the site again with the input 'site'." ;;
+    not_a_site) echo "The app serves something else than a static site: use another name." ;;
+  esac
+}
+
 # fail_http WHAT: the call just made answered something we can't go on from.
 fail_http() {
+  local hint
   case "$HTTP_CODE" in
     401) die "Caravana answered 401 $1: check the input 'token' (is it revoked, expired or for another host?)." ;;
     403) die "Caravana answered 403 $1: $(describe_error). Check the input 'token': a deploy token works only for its own app." ;;
@@ -389,9 +416,21 @@ fail_http() {
       if [ "$(error_code)" = app_stopped ]; then
         die "The app is stopped: start it first (Caravana said $(describe_error))."
       fi
-      die "Caravana answered $HTTP_CODE $1: $(describe_error)"
+      hint="$(refusal_hint)"
+      die "Caravana answered $HTTP_CODE $1: $(describe_error)${hint:+ $hint}"
       ;;
   esac
+}
+
+# refused SUBJECT WHAT: the call just made was refused. The job summary says
+# so (with the hint, when there is one), then the step fails as fail_http does.
+# In preview mode nothing is commented: a refused deploy has no status to say.
+refused() {
+  local hint
+  hint="$(refusal_hint)"
+  summary_note="$1 was refused ($HTTP_CODE): $(describe_error)${hint:+ $hint}"
+  write_summary
+  fail_http "$2"
 }
 
 # location_of: the Location header's path, or empty.
@@ -825,6 +864,10 @@ send_deploy() {
     upload-site)
       local query="" condition
       if [ -n "$SINGLE_PAGE" ]; then query="?singlePage=$SINGLE_PAGE"; fi
+      if [ -n "$SITE_DESTINATION" ]; then
+        if [ -n "$query" ]; then query="$query&"; else query="?"; fi
+        query="${query}destination=$SITE_DESTINATION"
+      fi
       # If-Match for an app that exists (quoted, as getApp's ETag gives it),
       # If-None-Match: * for a new one, so a race never replaces another app.
       if [ "$app_exists" = true ]; then condition="If-Match: \"$revision\""; else condition="If-None-Match: *"; fi
@@ -859,6 +902,12 @@ if [ "$mode" != promote-only ]; then
     echo "The app changed since it was read; reading it again and retrying once."
     read_app
     send_deploy
+  elif [ "$HTTP_CODE" = 409 ] && [ "$(error_code)" = app_exists ] && [ "$mode" = upload-site ]; then
+    # Another writer made the app between the read and the upload: it exists
+    # now, so the second try sends its revision.
+    echo "The app was made since it was read; reading it again and retrying once."
+    read_app
+    send_deploy
   elif [ "$HTTP_CODE" = 412 ] && [ "$(error_code)" = app_changed ] && [ "$mode" = replace-image ]; then
     echo "The app changed since it was read; reading it again and retrying once."
     read_app
@@ -868,7 +917,7 @@ if [ "$mode" != promote-only ]; then
     build_payload
     send_deploy
   fi
-  [ "$HTTP_CODE" = 202 ] || fail_http "deploying app '$APP_ID'"
+  [ "$HTTP_CODE" = 202 ] || refused "The deploy" "deploying app '$APP_ID'"
 fi
 
 # --------------------------------------------------------- follow it
@@ -1015,9 +1064,7 @@ if [ -n "$PROMOTE" ]; then
   call_or_die POST "/v1/apps/$APP_ID/promote" -H 'Content-Type: application/json' \
     ${origin_args[@]+"${origin_args[@]}"} --data "$(jq -nc --arg to "$PROMOTE" '{to: $to}')"
   if [ "$HTTP_CODE" != 202 ]; then
-    summary_note="Promoting to \`$PROMOTE\` was refused ($HTTP_CODE): $(describe_error)"
-    write_summary
-    fail_http "promoting app '$APP_ID' to '$PROMOTE'"
+    refused "Promoting to \`$PROMOTE\`" "promoting app '$APP_ID' to '$PROMOTE'"
   fi
   track
   set_output promotion-id "$deploy_id"

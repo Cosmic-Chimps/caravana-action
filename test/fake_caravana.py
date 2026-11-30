@@ -27,6 +27,10 @@ Scenario keys (all optional; see test/run.sh for the defaults):
     always_stale     true: every POST with If-Match answers 412 app_changed
     transient_503    this many 503s on the first reads of the deployment
     absolute_location true: the Location header is a full URL
+  site             what PUT /v1/apps/{id}/site does: post_error (as for deploy), stale_once
+                   (the first PUT with If-Match answers 412), exists_once (true: the
+                   first PUT with If-None-Match: * answers 409 app_exists and the app
+                   exists from then on); a 202 answer follows the "deploy" settings
   promote          what POST /v1/apps/{id}/promote does: target (app ID of the
                    target), initial, final, polls, error, warnings, post_error
   apps             {app ID: AppRecord parts}: GET /v1/apps/{id} answers that one
@@ -299,6 +303,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, error_body("unsupported_media_type", "request body must be a page or an archive"))
         if_match = self.headers.get("If-Match")
         if_none = self.headers.get("If-None-Match")
+        if if_none is not None and rec is None and cfg.get("exists_once"):
+            # Another writer makes the app just before this upload lands.
+            cfg["exists_once"] = False
+            made = {"defined": True, "revision": "0123456789abcdef", "app": {
+                "id": app_id, "source": {"kind": "site"},
+                "services": [{"name": "web", "image": "caddy@sha256:" + "e" * 64}]}}
+            if apps is not None:
+                apps[app_id] = made
+            else:
+                scenario["app"] = made
+            return self.reply(409, error_body("app_exists", "app %r exists" % app_id, "id"))
         if if_none is not None:
             if if_none != "*":
                 return self.reply(400, error_body("invalid_field", "must be *", "If-None-Match"))

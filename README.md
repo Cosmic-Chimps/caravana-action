@@ -166,7 +166,25 @@ A landing page, an exported docs folder or a front end's `dist/` doesn't need an
 the workflow and give the folder (or one `.html` file, or a `.zip`) as `site`:
 
 ```yaml
-      - run: npm ci && npm run build
+name: Site
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
       - uses: Cosmic-Chimps/caravana-action@v1
         with:
           url: https://caravana.example.com
@@ -182,8 +200,25 @@ the workflow and give the folder (or one `.html` file, or a `.zip`) as `site`:
 Caravana keeps the site in one of its backup destinations and serves it with Caddy, so the
 installation needs a backup destination, and Caravana 0.24 or later. The first upload makes the app
 (with no domain: add one in the console); later uploads replace the site and keep the app's other
-settings. Each upload is a deploy like an image's: it can be rolled back and promoted, and a deploy
-token for the app may make it. At most 50 MB once packed.
+settings. Each upload is a deploy like an image's: it can be rolled back and promoted. At most
+50 MB once packed.
+
+A deploy token for the app may upload new versions of the site. Making the app (the first upload)
+and changing `single-page` or `site-destination` need an API token with maintain on the app's
+place. `site-destination` names the backup destination to keep the site in; left empty, Caravana
+picks the one the site already uses, else the project's, else the installation's default.
+
+When Caravana refuses, the step fails with its message, writes it in the job summary, and adds what
+to do:
+
+- `site_refused`: an entry of the site is not allowed (a link, a path that climbs out of the site,
+  a file too large). The message names it. Fix it and run again.
+- `no_backup_destination`: add a backup destination in Caravana (Settings > Backup storage).
+- `site_store_unavailable`: the backup destination didn't take the archive. Check it in Caravana
+  and run again.
+- `site_archive_missing`: the archive a redeploy or promotion needs is no longer kept (Caravana
+  keeps only the newest versions'). Upload the site again with `site`.
+- `not_a_site`: the app serves something else than a static site. Use another name.
 
 ## A preview for every pull request
 
@@ -263,6 +298,7 @@ with previews (API 0.54).
 | `definition` | no | | Path to a JSON file holding the app. Used when the app is missing or has no definition. |
 | `site` | no | | A static site to upload instead of an image: an `.html` file, a `.zip`, a `.tar.gz`, or a folder (packed into a tar.gz). See [A static site](#a-static-site). Refuses `image`, `definition` and `preview`. |
 | `single-page` | no | | With `site`: `true` serves `/index.html` for every path the site has no file for, `false` turns that off. Empty keeps the app's choice. |
+| `site-destination` | no | | With `site`: the name of the Caravana backup destination to keep the site in. Empty lets Caravana choose: the one the site already uses, else the project's, else the installation's default. Changing it needs a token with maintain, not a deploy token. |
 | `wait` | no | `true` | Wait for the deployment to end. `false` prints the deployment ID and finishes. |
 | `timeout` | no | `600` | Seconds to wait for a deployment (and again for a promotion). Caravana carries on after a timeout. |
 | `promote` | no | | An environment of the app's project to promote to. With `image` or `definition`, the deployment is made first and promoted once healthy; alone, nothing is deployed and the newest healthy deployment is promoted. Needs `wait: true`. |
@@ -341,6 +377,7 @@ Nothing else about your repository or workflow is sent.
   origin (commit, ref, actor, run) being recorded and shown; an older Caravana ignores the
   origin headers.
 - Caravana with previews (API 0.54) for `preview: true`.
+- Caravana 0.24.0 or later (API 0.75) and a backup destination for `site`.
 - A runner with bash, curl and jq. GitHub-hosted Linux and macOS runners have all three.
 
 ## Development

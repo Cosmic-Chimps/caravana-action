@@ -873,6 +873,13 @@ eq "no deploy" 0 "$(count POST '/deployments$')"
 eq "no comment" 0 "$(count GET '^/repos/')"
 summary_has "Opening the preview environment was refused (409)"
 
+echo "-- a refused deploy of a preview: the summary says so, no comment (it has no status to say)"
+run_case preview-deploy-refused "$(ov "$GH" "$SRC" '{"deploy": {"post_error": {"status": 409, "error": {"code": "app_not_defined", "message": "the app has no services yet"}}}}')" "${PV[@]}"
+exit_is 1
+out_has "::error::Caravana answered 409 deploying app 'shop--pr-12--web': app_not_defined: the app has no services yet"
+summary_has "The deploy was refused (409): app_not_defined: the app has no services yet"
+eq "no comment" 0 "$(count POST '^/repos/')"
+
 echo "-- a missing preview secret dies before anything is changed"
 run_case preview-missing-secret "$(ov "$GH" "$SRC")" "${PV[@]}" CARAVANA_PREVIEW_SECRETS=
 exit_is 1
@@ -982,6 +989,93 @@ no_requests
 run_case site-single-page-alone '{}' CARAVANA_APP=landing CARAVANA_SINGLE_PAGE=true
 exit_is 1
 out_has "The input 'single-page' needs the input 'site'."
+
+echo "-- the site's backup destination"
+run_case site-destination-and-single-page "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" \
+  CARAVANA_SINGLE_PAGE=true CARAVANA_SITE_DESTINATION=archive-2.s3
+exit_is 0
+eq "both in the query" "/v1/apps/landing/site?singlePage=true&destination=archive-2.s3" "$(req PUT "$SITEPATH" 0 '.path')"
+
+run_case site-destination-alone "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" CARAVANA_SITE_DESTINATION=archive_2
+exit_is 0
+eq "destination only" "/v1/apps/landing/site?destination=archive_2" "$(req PUT "$SITEPATH" 0 '.path')"
+
+run_case site-destination-without-site '{}' CARAVANA_APP=landing CARAVANA_SITE_DESTINATION=archive
+exit_is 1
+out_has "The input 'site-destination' needs the input 'site'."
+no_requests
+
+run_case site-destination-bad-value '{}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" 'CARAVANA_SITE_DESTINATION=a b&c=d'
+exit_is 1
+out_has "The input 'site-destination' ('a b&c=d') must be the name of a backup destination"
+no_requests
+
+echo "-- site and preview"
+run_case site-preview-open '{}' "${PV[@]}" CARAVANA_IMAGE= "CARAVANA_SITE=$tmp/landing.html"
+exit_is 1
+out_has "The input 'site' can't be used with 'preview' yet"
+out_lacks "'image' is empty"
+no_requests
+
+run_case site-preview-closed '{}' "${PV[@]}" CARAVANA_IMAGE= "CARAVANA_SITE=$tmp/landing.html" "GITHUB_EVENT_PATH=$tmp/ev-closed.json"
+exit_is 1
+out_has "The input 'site' can't be used with 'preview' yet"
+no_requests
+
+echo "-- another writer makes the app first"
+run_case site-exists-once "$(jq -c -n '{app: null, site: {exists_once: true}}')" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 0
+eq "two uploads" 2 "$(count PUT "$SITEPATH")"
+eq "the first is a create" '*' "$(req PUT "$SITEPATH" 0 '.headers["if-none-match"]')"
+eq "the second is an edit" '"0123456789abcdef"' "$(req PUT "$SITEPATH" 1 '.headers["if-match"]')"
+eq "the app was read again" 2 "$(count GET '^/v1/apps/landing$')"
+out_has "The app was made since it was read; reading it again and retrying once."
+
+echo "-- refusals reach the job summary"
+run_case site-no-backup-destination "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
+  <(printf '{"site": {"post_error": {"status": 409, "error": {"code": "no_backup_destination", "message": "no backup destination is set"}}}}'))" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 1
+out_has "::error::Caravana answered 409 deploying app 'landing': no_backup_destination: no backup destination is set Add a backup destination in Caravana (Settings > Backup storage)"
+summary_has "The deploy was refused (409): no_backup_destination: no backup destination is set"
+summary_has "Add a backup destination in Caravana (Settings > Backup storage)"
+eq "one upload, no retry" 1 "$(count PUT "$SITEPATH")"
+
+run_case site-refused-entry "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
+  <(printf '{"site": {"post_error": {"status": 422, "error": {"code": "site_refused", "message": "\\"../x\\" climbs out of the site'"'"'s folder.", "field": "site"}}}}'))" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 1
+out_has "Fix the entry of the site that Caravana names, then run the step again."
+summary_has '"../x" climbs out of the site'"'"'s folder.'
+summary_has "Fix the entry of the site that Caravana names, then run the step again."
+
+run_case site-store-unavailable "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
+  <(printf '{"site": {"post_error": {"status": 502, "error": {"code": "site_store_unavailable", "message": "the backup destination refused the archive"}}}}'))" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 1
+summary_has "The backup destination did not take the archive: check it in Caravana, then run the step again."
+
+run_case site-not-a-site "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
+  <(printf '{"site": {"post_error": {"status": 409, "error": {"code": "not_a_site", "message": "app landing is not a static site"}}}}'))" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html"
+exit_is 1
+summary_has "The app serves something else than a static site: use another name."
+
+# A redeploy of a site app (no site given) can need an archive that is gone.
+run_case site-redeploy-archive-missing "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
+  <(printf '{"deploy": {"post_error": {"status": 409, "error": {"code": "site_archive_missing", "message": "the site archive of that version is no longer kept"}}}}'))" \
+  CARAVANA_APP=landing
+exit_is 1
+outputs_has mode=redeploy
+out_has "upload the site again with the input 'site'."
+summary_has "The deploy was refused (409): site_archive_missing: the site archive of that version is no longer kept"
+summary_has "upload the site again with the input 'site'."
+
+# Any refused deploy writes the summary, with or without a hint.
+run_case image-refused-summary "$(ov '{"deploy": {"post_error": {"status": 409, "error": {"code": "app_not_defined", "message": "the app has no services yet"}}}}')" \
+  CARAVANA_APP=web "CARAVANA_IMAGE=$IMG"
+exit_is 1
+summary_has "The deploy was refused (409): app_not_defined: the app has no services yet"
 
 echo "== the token in the log"
 # A token no real run would have, to prove masking and stdin are not luck of
