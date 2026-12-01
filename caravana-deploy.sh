@@ -21,6 +21,10 @@
 #   CARAVANA_SITE_DESTINATION  with CARAVANA_SITE: the name of the Caravana backup
 #                         destination to keep the site in; empty lets Caravana
 #                         choose (changing it needs a token with maintain)
+#   CARAVANA_SITE_DOMAIN  with CARAVANA_SITE: a host the site is served at; a new site
+#                         gets it, a stored site that lacks it gains it beside its
+#                         others, one it has changes nothing (adding it needs maintain
+#                         on the app's environment); Caravana 0.25 or later
 #   CARAVANA_WAIT         "true" (default) waits for the rollout; "false" does not
 #   CARAVANA_TIMEOUT      seconds to wait (default 600)
 #   CARAVANA_PROMOTE      an environment to promote to once healthy
@@ -72,6 +76,7 @@ DEFINITION="${CARAVANA_DEFINITION:-}"
 SITE="${CARAVANA_SITE:-}"
 SINGLE_PAGE="${CARAVANA_SINGLE_PAGE:-}"
 SITE_DESTINATION="${CARAVANA_SITE_DESTINATION:-}"
+SITE_DOMAIN="${CARAVANA_SITE_DOMAIN:-}"
 WAIT="${CARAVANA_WAIT:-true}"
 TIMEOUT="${CARAVANA_TIMEOUT:-600}"
 PROMOTE="${CARAVANA_PROMOTE:-}"
@@ -298,9 +303,19 @@ if [ -n "$SITE" ]; then
   if [ -n "$SITE_DESTINATION" ] && ! printf '%s' "$SITE_DESTINATION" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'; then
     die "The input 'site-destination' ('$SITE_DESTINATION') must be the name of a backup destination: 1 to 32 lowercase letters, digits or '-', starting and ending with a letter or digit."
   fi
+  # A host name as preview-domain's, lowercased as Caravana does; this also
+  # keeps the query string free of anything that needs escaping.
+  if [ -n "$SITE_DOMAIN" ]; then
+    site_host="$(printf '%s' "$SITE_DOMAIN" | tr '[:upper:]' '[:lower:]')"
+    if [ "${#site_host}" -gt 253 ] || ! printf '%s' "$site_host" | grep -Eq '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'; then
+      die "The input 'site-domain' ('$SITE_DOMAIN') is not a host name: use lowercase letters, digits, '-' and '.', like www.example.com."
+    fi
+    SITE_DOMAIN="$site_host"
+  fi
 else
   [ -z "$SINGLE_PAGE" ]      || die "The input 'single-page' needs the input 'site'."
   [ -z "$SITE_DESTINATION" ] || die "The input 'site-destination' needs the input 'site'."
+  [ -z "$SITE_DOMAIN" ]      || die "The input 'site-domain' needs the input 'site'."
 fi
 
 if [ -n "$DEFINITION" ]; then
@@ -393,6 +408,7 @@ describe_error() {
 }
 
 error_code() { jq -r '.error.code // ""' "$body" 2> /dev/null || true; }
+error_field() { jq -r '.error.field // ""' "$body" 2> /dev/null || true; }
 
 # refusal_hint: what to do about the refusals that have a fix (empty for the
 # others).
@@ -403,6 +419,13 @@ refusal_hint() {
     site_store_unavailable) echo "The backup destination did not take the archive: check it in Caravana, then run the step again." ;;
     site_archive_missing) echo "The archive this deploy needs is no longer kept: upload the site again with the input 'site'." ;;
     not_a_site) echo "The app serves something else than a static site: use another name." ;;
+    domain_taken) echo "Another app has the host in 'site-domain': remove it there or choose another." ;;
+    dns_record_exists) echo "The DNS record of the host in 'site-domain' points elsewhere: change or remove it in the DNS zone, or choose another host." ;;
+    not_allowed)
+      if [ "$(error_field)" = domain ]; then
+        echo "Adding the domain in 'site-domain' needs maintain on the app's environment: the token's person has less."
+      fi
+      ;;
   esac
 }
 
@@ -411,7 +434,10 @@ fail_http() {
   local hint
   case "$HTTP_CODE" in
     401) die "Caravana answered 401 $1: check the input 'token' (is it revoked, expired or for another host?)." ;;
-    403) die "Caravana answered 403 $1: $(describe_error). Check the input 'token': a deploy token works only for its own app." ;;
+    403)
+      hint="$(refusal_hint)"
+      die "Caravana answered 403 $1: $(describe_error). ${hint:-Check the input 'token': a deploy token works only for its own app.}"
+      ;;
     *)
       if [ "$(error_code)" = app_stopped ]; then
         die "The app is stopped: start it first (Caravana said $(describe_error))."
@@ -823,7 +849,8 @@ else
     replace-image) add_summary "| Did | deployed a new image into the stored app |" ;;
     define)        add_summary "| Did | defined the app from \`$DEFINITION\` and deployed it |" ;;
     redeploy)      add_summary "| Did | redeployed the app as stored |" ;;
-    upload-site)   add_summary "| Did | uploaded the static site \`$SITE\` and deployed it |" ;;
+    upload-site)   add_summary "| Did | uploaded the static site \`$SITE\` and deployed it |"
+                   if [ -n "$SITE_DOMAIN" ]; then add_summary "| Domain | \`$SITE_DOMAIN\` |"; fi ;;
     promote-only)  add_summary "| Did | promoted only, without deploying first |" ;;
   esac
 fi
@@ -862,12 +889,10 @@ send_deploy() {
         ${origin_args[@]+"${origin_args[@]}"} --data-binary ''
       ;;
     upload-site)
-      local query="" condition
-      if [ -n "$SINGLE_PAGE" ]; then query="?singlePage=$SINGLE_PAGE"; fi
-      if [ -n "$SITE_DESTINATION" ]; then
-        if [ -n "$query" ]; then query="$query&"; else query="?"; fi
-        query="${query}destination=$SITE_DESTINATION"
-      fi
+      local query="" condition param
+      for param in ${SINGLE_PAGE:+"singlePage=$SINGLE_PAGE"} ${SITE_DESTINATION:+"destination=$SITE_DESTINATION"} ${SITE_DOMAIN:+"domain=$SITE_DOMAIN"}; do
+        query="${query:-?}${query:+&}$param"
+      done
       # If-Match for an app that exists (quoted, as getApp's ETag gives it),
       # If-None-Match: * for a new one, so a race never replaces another app.
       if [ "$app_exists" = true ]; then condition="If-Match: \"$revision\""; else condition="If-None-Match: *"; fi

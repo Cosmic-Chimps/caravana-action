@@ -52,6 +52,10 @@ inputs:
     description: "With site: the name of the Caravana backup destination to keep the site in. Empty lets Caravana choose: the one the site already uses, else the project's, else the installation's default. Changing it needs a token with maintain, not a deploy token."
     required: false
     default: ""
+  site-domain:
+    description: "With site: a host the site is served at, like www.example.com. A new site is made with it; a site that doesn't have it yet gains it, beside its other domains; one it has changes nothing. Needs Caravana 0.25 or later, and a token whose person has maintain on the app's environment when the domain is added."
+    required: false
+    default: ""
   wait:
     description: Wait for the deployment to end. "false" prints the deployment ID and finishes.
     required: false
@@ -136,6 +140,7 @@ runs:
         CARAVANA_SITE: ${{ inputs.site }}
         CARAVANA_SINGLE_PAGE: ${{ inputs.single-page }}
         CARAVANA_SITE_DESTINATION: ${{ inputs.site-destination }}
+        CARAVANA_SITE_DOMAIN: ${{ inputs.site-domain }}
         CARAVANA_WAIT: ${{ inputs.wait }}
         CARAVANA_TIMEOUT: ${{ inputs.timeout }}
         CARAVANA_PROMOTE: ${{ inputs.promote }}

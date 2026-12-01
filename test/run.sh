@@ -1015,6 +1015,32 @@ exit_is 1
 out_has "The input 'site-destination' ('Archive.S3') must be the name of a backup destination: 1 to 32 lowercase letters"
 no_requests
 
+echo "-- the site's domain"
+run_case site-domain-alone "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" CARAVANA_SITE_DOMAIN=Docs.Example.com
+exit_is 0
+eq "domain only, lowercased" "/v1/apps/landing/site?domain=docs.example.com" "$(req PUT "$SITEPATH" 0 '.path')"
+summary_has '| Domain | `docs.example.com` |'
+
+run_case site-domain-all-three "$SITEAPP" CARAVANA_APP=landing "CARAVANA_SITE=$tmp/dist" \
+  CARAVANA_SINGLE_PAGE=true CARAVANA_SITE_DESTINATION=archive-2 CARAVANA_SITE_DOMAIN=www.example.com
+exit_is 0
+eq "all three in the query" "/v1/apps/landing/site?singlePage=true&destination=archive-2&domain=www.example.com" "$(req PUT "$SITEPATH" 0 '.path')"
+
+run_case site-domain-without-site '{}' CARAVANA_APP=landing CARAVANA_SITE_DOMAIN=www.example.com
+exit_is 1
+out_has "The input 'site-domain' needs the input 'site'."
+no_requests
+
+run_case site-domain-bad-value '{}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" 'CARAVANA_SITE_DOMAIN=a b&c=d'
+exit_is 1
+out_has "The input 'site-domain' ('a b&c=d') is not a host name: use lowercase letters, digits, '-' and '.', like www.example.com."
+no_requests
+
+run_case site-domain-underscore '{}' CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" CARAVANA_SITE_DOMAIN=x_y.com
+exit_is 1
+out_has "The input 'site-domain' ('x_y.com') is not a host name"
+no_requests
+
 echo "-- site and preview"
 run_case site-preview-open '{}' "${PV[@]}" CARAVANA_IMAGE= "CARAVANA_SITE=$tmp/landing.html"
 exit_is 1
@@ -1045,6 +1071,32 @@ out_has "::error::Caravana answered 409 deploying app 'landing': no_backup_desti
 summary_has "The deploy was refused (409): no_backup_destination: no backup destination is set"
 summary_has "Add a backup destination in Caravana (Settings > Backup storage)"
 eq "one upload, no retry" 1 "$(count PUT "$SITEPATH")"
+
+site_refusal() { # STATUS CODE MESSAGE, on the field domain
+  jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
+    <(jq -n --arg s "$1" --arg c "$2" --arg m "$3" \
+      '{site: {post_error: {status: ($s | tonumber), error: {code: $c, message: $m, field: "domain"}}}}')
+}
+
+run_case site-domain-taken "$(site_refusal 409 domain_taken "another app has docs.example.com")" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" CARAVANA_SITE_DOMAIN=docs.example.com
+exit_is 1
+out_has "::error::Caravana answered 409 deploying app 'landing': domain_taken: another app has docs.example.com (domain) - Another app has the host in 'site-domain': remove it there or choose another."
+summary_has "The deploy was refused (409): domain_taken: another app has docs.example.com (domain)"
+summary_has "Another app has the host in 'site-domain'"
+
+run_case site-domain-dns-record "$(site_refusal 409 dns_record_exists "docs.example.com has a record that points elsewhere")" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" CARAVANA_SITE_DOMAIN=docs.example.com
+exit_is 1
+out_has "dns_record_exists: docs.example.com has a record that points elsewhere (domain) - The DNS record of the host in 'site-domain' points elsewhere"
+summary_has "The DNS record of the host in 'site-domain' points elsewhere: change or remove it in the DNS zone, or choose another host."
+
+run_case site-domain-not-allowed "$(site_refusal 403 not_allowed "adding a domain needs maintain")" \
+  CARAVANA_APP=landing "CARAVANA_SITE=$tmp/landing.html" CARAVANA_SITE_DOMAIN=docs.example.com
+exit_is 1
+out_has "::error::Caravana answered 403 deploying app 'landing': not_allowed: adding a domain needs maintain (domain). Adding the domain in 'site-domain' needs maintain on the app's environment: the token's person has less."
+out_lacks "a deploy token works only for its own app"
+summary_has "The deploy was refused (403): not_allowed: adding a domain needs maintain (domain) - Adding the domain in 'site-domain' needs maintain"
 
 run_case site-refused-entry "$(jq -s '.[0] * .[1]' <(printf '%s' "$SITEAPP") \
   <(printf '{"site": {"post_error": {"status": 422, "error": {"code": "site_refused", "message": "\\"../x\\" climbs out of the site'"'"'s folder.", "field": "site"}}}}'))" \

@@ -194,12 +194,13 @@ jobs:
           name: landing
           site: dist
           single-page: true   # a router in the browser takes every path
+          site-domain: www.example.com
           promote: production
 ```
 
 Caravana keeps the site in one of its backup destinations and serves it with Caddy, so the
-installation needs a backup destination, and Caravana 0.24 or later. The first upload makes the app
-(with no domain: add one in the console); later uploads replace the site and keep the app's other
+installation needs a backup destination, and Caravana 0.24 or later. The first upload makes the app,
+served at `site-domain` when it is given; later uploads replace the site and keep the app's other
 settings. Each upload is a deploy like an image's: it can be rolled back and promoted. At most
 50 MB once packed.
 
@@ -207,6 +208,12 @@ A deploy token for the app may upload new versions of the site. Making the app (
 and changing `single-page` or `site-destination` need an API token with maintain on the app's
 place. `site-destination` names the backup destination to keep the site in; left empty, Caravana
 picks the one the site already uses, else the project's, else the installation's default.
+
+`site-domain` (Caravana 0.25 or later) is a host name, like `www.example.com`, which Caravana
+lowercases. A site that doesn't have that domain gains it, beside its other domains and never in
+place of one; a site that has it changes nothing, so the same step can run on every push. Only the
+upload that makes the app or adds the domain needs maintain on the app's environment; with a deploy
+token, the person who made the token needs it.
 
 When Caravana refuses, the step fails with its message, writes it in the job summary, and adds what
 to do:
@@ -219,6 +226,11 @@ to do:
 - `site_archive_missing`: the archive a redeploy or promotion needs is no longer kept (Caravana
   keeps only the newest versions'). Upload the site again with `site`.
 - `not_a_site`: the app serves something else than a static site. Use another name.
+- `domain_taken`: another app has the host in `site-domain`. Remove it there or choose another.
+- `dns_record_exists`: the host is under a DNS zone connected to Caravana, and its record points
+  elsewhere. Change or remove the record, or choose another host.
+- `not_allowed` for the field `domain`: adding the domain needs maintain on the app's environment,
+  and the token's person has less.
 
 ## A preview for every pull request
 
@@ -299,6 +311,7 @@ with previews (API 0.54).
 | `site` | no | | A static site to upload instead of an image: an `.html` file, a `.zip`, a `.tar.gz`, or a folder (packed into a tar.gz). See [A static site](#a-static-site). Refuses `image`, `definition` and `preview`. |
 | `single-page` | no | | With `site`: `true` serves `/index.html` for every path the site has no file for, `false` turns that off. Empty keeps the app's choice. |
 | `site-destination` | no | | With `site`: the name of the Caravana backup destination to keep the site in. Empty lets Caravana choose: the one the site already uses, else the project's, else the installation's default. Changing it needs a token with maintain, not a deploy token. |
+| `site-domain` | no | | With `site`: a host the site is served at, like `www.example.com`. A new site is made with it; a site that doesn't have it yet gains it, beside its other domains; one it has changes nothing. Needs Caravana 0.25 or later, and a token whose person has maintain on the app's environment when the domain is added. |
 | `wait` | no | `true` | Wait for the deployment to end. `false` prints the deployment ID and finishes. |
 | `timeout` | no | `600` | Seconds to wait for a deployment (and again for a promotion). Caravana carries on after a timeout. |
 | `promote` | no | | An environment of the app's project to promote to. With `image` or `definition`, the deployment is made first and promoted once healthy; alone, nothing is deployed and the newest healthy deployment is promoted. Needs `wait: true`. |
@@ -378,6 +391,7 @@ Nothing else about your repository or workflow is sent.
   origin headers.
 - Caravana with previews (API 0.54) for `preview: true`.
 - Caravana 0.24.0 or later (API 0.75) and a backup destination for `site`.
+- Caravana 0.25.0 or later (API 0.78) for `site-domain`.
 - A runner with bash, curl and jq. GitHub-hosted Linux and macOS runners have all three.
 
 ## Development
