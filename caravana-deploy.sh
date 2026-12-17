@@ -630,7 +630,9 @@ preview_close() {
   set_output mode preview-closed
   add_summary "| Did | closed the preview and removed its app |"
   add_summary "| App | \`$APP_ID\` |"
-  call_or_die DELETE "/v1/apps/$APP_ID"
+  # Caravana answers a delete within 95 s (it waits up to 35 s for a deploy of the app to let go, and the copies with
+  # volumes take their stop time), past the 60 s every other call gets: the last --max-time is the one curl keeps.
+  call_or_die DELETE "/v1/apps/$APP_ID" --max-time 120
   case "$HTTP_CODE" in
     2??) echo "Deleted app '$APP_ID'." ;;
     404) echo "App '$APP_ID' was already gone." ;;
